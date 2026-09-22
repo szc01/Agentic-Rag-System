@@ -15,12 +15,34 @@
   }
 
   // 行内语法：行内代码 → 加粗 → 斜体 → 链接（在 HTML 已转义之后执行）
+  // 链接协议白名单：只放行 http(s): / mailto:（外链，新标签打开）与同源相对路径
+  // （/path、./x、../x）和页内锚点（#x）。其余（javascript:/data:/vbscript: 等）
+  // 降级为纯文本——回答内容源自用户上传的文档，不能让它变成可点击的脚本载荷。
+  // 注意 `/(?!\/)`：把协议相对的 `//evil.com` 挡在外面（它不是同源路径）。
+  function linkKind(url) {
+    if (/^https?:/i.test(url) || /^mailto:/i.test(url)) return 'external';
+    if (/^\/(?!\/)/.test(url) || /^\.{1,2}\//.test(url) || /^#/.test(url)) return 'same-origin';
+    return null;
+  }
+
+  function safeLink(text, url) {
+    const kind = linkKind(url);
+    if (kind === 'external') {
+      return '<a href="' + url + '" target="_blank" rel="noopener noreferrer">' + text + '</a>';
+    }
+    if (kind === 'same-origin') {
+      // 站内跳转不加 target="_blank"：锚点/相对路径在原地导航体验更好
+      return '<a href="' + url + '">' + text + '</a>';
+    }
+    return text;
+  }
+
   function inline(text) {
     let t = escapeHtml(text);
     t = t.replace(/`([^`]+)`/g, '<code>$1</code>');
     t = t.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
     t = t.replace(/(^|[^*])\*([^*\s][^*]*)\*/g, '$1<em>$2</em>');
-    t = t.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
+    t = t.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (m, linkText, url) => safeLink(linkText, url));
     return t;
   }
 

@@ -37,7 +37,9 @@
         </button>
       </nav>
 
-      <div class="sidebar-footer">DeepSeek · BGE · pgvector</div>
+      <div class="sidebar-footer">
+        <button id="user-status" class="user-status" title="点击登录 / 登出">未登录</button>
+      </div>
     </aside>
 
     <!-- 内容区 -->
@@ -177,6 +179,29 @@
     </main>
   </div>
 
+  <!-- 登录弹窗 -->
+  <div id="login-modal" class="modal hidden">
+    <div class="modal-backdrop" id="login-backdrop"></div>
+    <div class="modal-panel modal-panel-sm">
+      <div class="modal-head">
+        <h2>登录</h2>
+        <div class="modal-actions">
+          <button id="login-close-btn" class="btn btn-ghost">取消</button>
+        </div>
+      </div>
+      <div class="login-form">
+        <label>用户名
+          <input id="login-username" type="text" autocomplete="username" placeholder="admin">
+        </label>
+        <label>密码
+          <input id="login-password" type="password" autocomplete="current-password" placeholder="••••••••">
+        </label>
+        <div id="login-error" class="login-error"></div>
+        <button id="login-submit-btn" class="btn btn-primary login-submit">登录</button>
+      </div>
+    </div>
+  </div>
+
   <!-- 报告查看弹窗 -->
   <div id="report-modal" class="modal hidden">
     <div class="modal-backdrop" id="modal-backdrop"></div>
@@ -184,7 +209,7 @@
       <div class="modal-head">
         <h2 id="modal-title">报告</h2>
         <div class="modal-actions">
-          <a id="modal-download" class="btn btn-secondary" href="#">下载 Markdown</a>
+          <button id="modal-download" class="btn btn-secondary">下载 Markdown</button>
           <button id="modal-close" class="btn btn-ghost">关闭</button>
         </div>
       </div>

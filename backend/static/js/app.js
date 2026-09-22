@@ -18,9 +18,38 @@
     return isNaN(d) ? '—' : d.toLocaleString('zh-CN', { hour12: false });
   }
 
-  // 统一 fetch 封装：JSON 解析 + 错误提示
+  // ── JWT 登录态 ──────────────────────────────────────────
+  // sessionStorage（而非 localStorage）：降低存储型 XSS 的令牌窃取后果——
+  // 关标签页即失效，且不会长期驻留磁盘
+  const TOKEN_KEY = 'agentic_rag_token';
+
+  function getToken() {
+    try { return sessionStorage.getItem(TOKEN_KEY) || ''; } catch (e) { return ''; }
+  }
+  function setToken(t) {
+    try {
+      if (t) sessionStorage.setItem(TOKEN_KEY, t);
+      else sessionStorage.removeItem(TOKEN_KEY);
+    } catch (e) { /* 存储不可用时忽略 */ }
+  }
+  function authHeaders(extra) {
+    const h = Object.assign({}, extra || {});
+    const t = getToken();
+    if (t) h['Authorization'] = 'Bearer ' + t;
+    return h;
+  }
+
+  // 401 统一处理：清掉失效令牌、刷新登录态并弹登录框
+  // （不清 token 会停在“已登录却反复弹窗”的矛盾状态）
+  function handleUnauthorized() {
+    setToken('');
+    refreshLoginStatus();
+    showLoginModal();
+  }
+
+  // 统一 fetch 封装：JSON 解析 + 错误提示（自动带 Bearer Token，401 时弹登录）
   async function api(path, opts = {}) {
-    const cfg = Object.assign({ headers: {} }, opts);
+    const cfg = Object.assign({ headers: authHeaders() }, opts);
     if (cfg.body && !(cfg.body instanceof FormData) && typeof cfg.body === 'object') {
       cfg.body = JSON.stringify(cfg.body);
       cfg.headers['Content-Type'] = 'application/json';
@@ -32,6 +61,7 @@
       throw new Error('网络错误，请确认后端已启动');
     }
     if (!resp.ok) {
+      if (resp.status === 401) { handleUnauthorized(); }
       let msg = '请求失败 (' + resp.status + ')';
       try {
         const j = await resp.json();
@@ -377,10 +407,11 @@
   async function streamSSE(url, body, onEvent) {
     const resp = await fetch(url, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify(body),
     });
     if (!resp.ok) {
+      if (resp.status === 401) { handleUnauthorized(); }
       let msg = '请求失败 (' + resp.status + ')';
       try { const j = await resp.json(); msg = j.detail || msg; } catch (e) { /* ignore */ }
       throw new Error(msg);
@@ -416,6 +447,74 @@
     try { data = JSON.parse(data); } catch (e) { /* 保留原始字符串 */ }
     return { event: event, data: data };
   }
+
+  // ── 登录 / 登出 ─────────────────────────────────────────
+  function showLoginModal() {
+    $('#login-modal').classList.remove('hidden');
+    const u = $('#login-username');
+    if (u) u.focus();
+  }
+  function hideLoginModal() {
+    $('#login-modal').classList.add('hidden');
+    $('#login-error').textContent = '';
+  }
+
+  async function doLogin() {
+    const u = $('#login-username').value.trim();
+    const p = $('#login-password').value;
+    if (!u || !p) { $('#login-error').textContent = '请输入用户名和密码'; return; }
+    $('#login-error').textContent = '';
+    try {
+      const resp = await fetch('/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: u, password: p }),
+      });
+      if (!resp.ok) {
+        let msg = '登录失败 (' + resp.status + ')';
+        try { const j = await resp.json(); msg = j.detail || msg; } catch (e) { /* ignore */ }
+        throw new Error(msg);
+      }
+      const j = await resp.json();
+      setToken(j.access_token);
+      $('#login-password').value = '';
+      hideLoginModal();
+      refreshLoginStatus();
+    } catch (e) {
+      $('#login-error').textContent = e.message;
+    }
+  }
+
+  function doLogout() {
+    setToken('');
+    refreshLoginStatus();
+  }
+
+  function refreshLoginStatus() {
+    const el = $('#user-status');
+    if (!el) return;
+    const t = getToken();
+    if (t) {
+      el.textContent = '已登录 · 点击登出';
+      el.classList.add('logged-in');
+      // 静默校验令牌是否仍有效（401 时 api() 会清掉无效令牌并提示重新登录）
+      api('/api/auth/me').catch(() => { setToken(''); refreshLoginStatus(); });
+    } else {
+      el.textContent = '未登录 · 点击登录';
+      el.classList.remove('logged-in');
+    }
+  }
+
+  $('#user-status').addEventListener('click', () => {
+    if (getToken()) { doLogout(); } else { showLoginModal(); }
+  });
+  $('#login-submit-btn').addEventListener('click', doLogin);
+  $('#login-close-btn').addEventListener('click', hideLoginModal);
+  $('#login-backdrop').addEventListener('click', hideLoginModal);
+  // 用户名/密码框内回车均可提交（此前只有密码框响应）
+  const loginOnEnter = (e) => { if (e.key === 'Enter') { e.preventDefault(); doLogin(); } };
+  $('#login-username').addEventListener('keydown', loginOnEnter);
+  $('#login-password').addEventListener('keydown', loginOnEnter);
 
   $('#search-btn').addEventListener('click', runSearch);
   $('#search-input').addEventListener('keydown', (e) => {
@@ -524,6 +623,33 @@
   };
   let reportPolling = false;
 
+  // 下载必须走 fetch（<a href> 导航带不上 Authorization 头，鉴权开启后必然 401）
+  async function downloadReport(id) {
+    let resp;
+    try {
+      resp = await fetch('/api/reports/' + id + '/download', { headers: authHeaders() });
+    } catch (e) {
+      alert('下载失败：网络错误，请确认后端已启动');
+      return;
+    }
+    if (!resp.ok) {
+      if (resp.status === 401) { handleUnauthorized(); }
+      let msg = '下载失败 (' + resp.status + ')';
+      try { const j = await resp.json(); msg = j.detail || msg; } catch (e) { /* ignore */ }
+      alert(msg);
+      return;
+    }
+    const blob = await resp.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'report-' + id + '.md';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  }
+
   async function loadReports() {
     const tbody = $('#report-tbody');
     try {
@@ -538,7 +664,7 @@
         const conf = r.confidence == null ? '—' : (r.confidence * 100).toFixed(0) + '%';
         const actions = r.status === 'ready'
           ? '<button class="btn btn-sm btn-secondary" data-view="' + r.id + '">查看</button> ' +
-            '<a class="btn btn-sm btn-secondary" href="/api/reports/' + r.id + '/download">下载</a>'
+            '<button class="btn btn-sm btn-secondary" data-download="' + r.id + '">下载</button>'
           : '<button class="btn btn-sm btn-secondary" data-view="' + r.id + '" disabled>待生成</button>';
         return '<tr>' +
           '<td>' + esc(r.topic) + '</td>' +
@@ -587,6 +713,8 @@
   });
 
   $('#report-tbody').addEventListener('click', async (e) => {
+    const dl = e.target.closest('button[data-download]');
+    if (dl) { downloadReport(dl.dataset.download); return; }
     const btn = e.target.closest('button[data-view]');
     if (!btn || btn.disabled) return;
     const id = btn.dataset.view;
@@ -598,15 +726,19 @@
     }
   });
 
+  let modalReportId = null;
   function openReportModal(id, md) {
+    modalReportId = id;
     $('#modal-title').textContent = '报告 #' + id;
-    $('#modal-download').href = '/api/reports/' + id + '/download';
     $('#report-viewer').innerHTML = renderMarkdown(md);
     $('#report-modal').classList.remove('hidden');
   }
   function closeReportModal() { $('#report-modal').classList.add('hidden'); }
   $('#modal-close').addEventListener('click', closeReportModal);
   $('#modal-backdrop').addEventListener('click', closeReportModal);
+  $('#modal-download').addEventListener('click', () => {
+    if (modalReportId != null) downloadReport(modalReportId);
+  });
 
   // ── 运营看板 ──────────────────────────────────────────
   async function loadDashboard() {
@@ -649,7 +781,8 @@
     }
   }
 
-  // 初始：恢复历史对话，再加载搜索视图（默认）
+  // 初始：恢复对话 + 刷新登录态，再加载搜索视图（默认）
+  refreshLoginStatus();
   loadTurns();
   if (turns.length) {
     turns.forEach((t) => renderTurn(t));
