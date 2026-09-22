@@ -8,5 +8,13 @@ from app.models.chunk import Chunk
 from app.models.query_log import QueryLog
 from app.models.report import Report
 from app.models.bm25_index_state import BM25IndexState
+from app.models.user import User
 
-__all__ = ["Document", "Chunk", "QueryLog", "Report", "BM25IndexState"]
+__all__ = [
+    "Document",
+    "Chunk",
+    "QueryLog",
+    "Report",
+    "BM25IndexState",
+    "User",
+]

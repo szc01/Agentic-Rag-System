@@ -4,6 +4,7 @@
   2. 项目根目录的 .env（容器/Docker 部署常用）
 """
 import os
+import sys
 from pathlib import Path
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from typing import Optional
@@ -45,6 +46,8 @@ class Settings(BaseSettings):
     # === 数据库（占位符仅供骨架启动验证，连库时会报错是预期的）===
     database_url: str = "postgresql+asyncpg://rag_user:rag_pass@localhost:5432/rag_db"
     sync_database_url: str = "postgresql://rag_user:rag_pass@localhost:5432/rag_db"
+    # SQL 回显：开发期可置 true 打印每条 SQL；生产必须 false（每条查询都进日志既慢又吵）
+    db_echo: bool = False
 
     # === Redis ===
     redis_url: str = "redis://localhost:6379/0"
@@ -71,6 +74,38 @@ class Settings(BaseSettings):
     jwt_secret: str = "dev-placeholder-secret-change-before-production"
     jwt_algorithm: str = "HS256"
     jwt_expire_minutes: int = 1440
+
+    # === 鉴权开关与默认管理员（安全：默认关闭便于本地演示；开启后业务 API 需 Bearer Token）===
+    auth_enabled: bool = False  # True 后只有 /api/health、/api/auth/login 免鉴权，其余（含 /mcp/）都要 Token
+    admin_username: str = "admin"
+    admin_password: str = "admin123"  # 开发默认值，生产环境必须通过环境变量覆盖
+
+    # bcrypt 代价因子：12 ≈ 单次 0.2s（本机 2026-09-22 实测，20 次采样 min 195ms /
+    # max 214ms；4 个进程抢 CPU 时约 252ms），仅登录/改密/种子时执行。
+    # ⚠️ 更正：此前注释与文档写的是「≈0.9s」，那是一次高负载下的单点测量，现无法复现；
+    #    以本注释为准（负载敏感，量级 0.2s 而非 0.9s）。
+    # 测试里调低到 4（≈0.8ms）可把整套用例压到秒级（见 tests/conftest.py）。
+    bcrypt_rounds: int = 12
+
+    # 登录失败限流：两个维度都要拦（同 IP+用户名 防单账号爆破；同 IP 防跨账号密码喷洒）
+    login_max_failures: int = 5          # 同 IP+用户名 在窗口内允许的失败次数
+    login_max_ip_failures: int = 20      # 同 IP 在窗口内允许的失败次数（覆盖喷洒）
+    login_window_seconds: float = 60.0
+    login_max_tracked_keys: int = 10000  # 计数器容量上限（超出按 LRU 淘汰，防内存被打满）
+
+    # === MCP Server（工具集成标准接口）===
+    mcp_enabled: bool = True  # 是否把 MCP Server 挂载到 /mcp（Streamable HTTP）
+    mcp_name: str = "agentic-rag-mcp"
+    mcp_version: str = "1.0.0"
+    # MCP Streamable HTTP 的 DNS rebinding 防护白名单（逗号分隔）。
+    # mcp SDK 在 host 为本机时自动开启防护，但它内置的 allowed_hosts 是
+    # ["127.0.0.1:*", "localhost:*", "[::1]:*"] —— 注意**模式必须带端口**，
+    # 所以 Host 为 "127.0.0.1"（无端口）同样会被 421 拒绝。
+    # 更关键：SDK 的默认白名单只认本机，部署到真实域名后 /mcp 会对所有请求
+    # 返回 421 Misdirected Request（且发生在鉴权之前，表现为"端点彻底不可用"）。
+    # 因此这里显式接管白名单，部署时把域名加进去即可。
+    mcp_allowed_hosts: str = "127.0.0.1:*,localhost:*,[::1]:*"
+    mcp_allowed_origins: str = "http://127.0.0.1:*,http://localhost:*,http://[::1]:*"
 
     # === 服务 ===
     host: str = "0.0.0.0"
@@ -103,9 +138,11 @@ def get_settings() -> Settings:
 settings = get_settings()
 
 
-# 启动时打印实际使用的 .env 路径（方便排查）
+# 启动时打印实际使用的 .env 路径（方便排查）。
+# 走 stderr：stdio 模式的 MCP Server（python -m app.mcp_server）里 stdout 是
+# JSON-RPC 通道，非 JSON 行混入会造成协议违规
 _env_used = _find_env_file()
 if _env_used:
-    print(f"[config] 加载环境变量: {_env_used}")
+    print(f"[config] 加载环境变量: {_env_used}", file=sys.stderr)
 else:
-    print(f"[config] ⚠️ 未找到 .env 文件，将使用系统环境变量或默认值")
+    print(f"[config] ⚠️ 未找到 .env 文件，将使用系统环境变量或默认值", file=sys.stderr)

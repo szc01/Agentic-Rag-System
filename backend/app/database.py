@@ -9,7 +9,7 @@ from app.config import settings
 # 异步引擎（asyncpg 驱动）
 engine = create_async_engine(
     settings.database_url,
-    echo=True,  # 开发阶段打印 SQL，生产关掉
+    echo=settings.db_echo,  # 由 DB_ECHO 控制；生产必须 false（默认 false）
     pool_size=10,
     max_overflow=20,
     pool_pre_ping=True,
@@ -41,9 +41,11 @@ async def ensure_schema() -> None:
     """建表 + 建 pgvector HNSW 向量索引（幂等）。
 
     供应用启动（lifespan）与脚本复用。
-    注意：需先 import app.models 把 ORM 模型注册到 Base.metadata，
-    否则 create_all 不会建出 chunks 等表。
+    本函数自己 import app.models 把 ORM 模型注册到 Base.metadata，
+    否则 create_all 不会建出 chunks / users 等表，后面的 ALTER 也会失败。
     """
+    import app.models  # noqa: F401  注册全部 ORM 模型，勿删（放在函数内避免循环导入）
+
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
         # pgvector HNSW 向量索引（幂等；chunks 表由 create_all 建好后再建索引，
@@ -75,4 +77,14 @@ async def ensure_schema() -> None:
         ))
         await conn.execute(text(
             "ALTER TABLE query_logs ADD COLUMN IF NOT EXISTS error TEXT"
+        ))
+        # users 表增量列（幂等）：令牌版本号。改密后 +1，使旧令牌立即失效
+        # （create_all 不会给既有表加列，沿用 query_logs 的同款 ALTER 补列方式）。
+        await conn.execute(text(
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS "
+            "token_version INTEGER NOT NULL DEFAULT 0"
+        ))
+        # role 的库级默认值对齐模型（最小权限：analyst），裸 SQL 插入不再需要显式给 role
+        await conn.execute(text(
+            "ALTER TABLE users ALTER COLUMN role SET DEFAULT 'analyst'"
         ))

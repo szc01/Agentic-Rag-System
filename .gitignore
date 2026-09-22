@@ -50,6 +50,8 @@ Thumbs.db
 htmlcov/
 .coverage
 .pytest_cache/
+# pytest 临时目录（scripts/run_pytest.py 用 --basetemp 指到项目内，避开系统 Temp 的批量删除防护）
+.pytest_tmp/
 
 # Alembic（版本文件保留，但数据文件忽略）
 alembic/versions/*.pyc
@@ -84,3 +86,41 @@ scripts/ui_*.py
 
 # 评测过程日志（脚本重定向输出，非交付物）
 backend/eval_*.txt
+
+# ── WorkBuddy 工作目录（项目记忆与日记，本地保留）──
+.workbuddy/
+
+# HTML 分享包（导出产物，与源文件重复）
+.trae-html-share-packages/
+
+# ── 学习 / 求职材料（本地保留，不进公开仓库）──
+# 基础编程练习（与 RAG 项目无关）
+/learning/
+
+# 根目录：学习讲解文档 + 面试题库 + 求职沟通记录
+# 说明：公开仓库里挂着面试题答案会被读成"背题"，学习文档同属个人复习材料，一并本地保留
+/导学-AgenticRAG.md
+/学习指南-AgenticRAG从入门到精通.md
+/学习文档-AgenticRAG-小白秋招通关版.md
+/学习文档-AgenticRAG-小白秋招通关版-v2.md
+/技术栈详解-秋招通关.html
+/秋招学习文档-AgenticRAG.html
+/面经-AgenticRAG.md
+/面试100题-智搜π.md
+/面试100题答案-智搜π.md
+/面试问答-105题-AgenticRAG.md
+/boss直聘回复-项目问答.txt
+
+# docs/：复习路线与代码审查记录
+# 说明：审查报告逐条记录了整改前的缺陷，属于过程材料，不在公开仓库保留
+docs/interview_prep_agentic_rag.md
+docs/knowledge_points_deep_dive.md
+docs/learning_guide_rag_interview.md
+docs/learning_roadmap.md
+docs/项目讲解五篇.md
+docs/代码审查报告-JWT与MCP集成-2026-09-22.md
+docs/变更审核-JWT与MCP集成.md
+docs/审查修复改动清单-2026-09-22.md
+
+# 面试演示脚本（复用项目代码的讲解用 demo）
+scripts/demo/

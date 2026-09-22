@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import uuid
 from typing import Literal
 
 from langgraph.graph import StateGraph, END
@@ -269,14 +270,17 @@ async def _invoke_graph(
 
     graph = get_compiled_graph()
 
+    # 如果调用方没传会话 ID，自动生成一个；LangGraph 1.x 在 compile(checkpointer=...)
+    # 后要求 config["configurable"]["thread_id"] 必须存在，否则会报 KeyError。
+    if thread_id is None:
+        thread_id = str(uuid.uuid4())
+
     # 跨请求恢复会话历史（指代消解）
-    if history is None and thread_id:
+    if history is None:
         history = await _load_session_history(thread_id)
     history = history or []
 
-    config = {"configurable": {"db": db}}
-    if thread_id:
-        config["configurable"]["thread_id"] = thread_id
+    config = {"configurable": {"db": db, "thread_id": thread_id}}
 
     final_state = await graph.ainvoke(
         {

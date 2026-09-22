@@ -25,7 +25,8 @@ trade-off：
   - 读：启动 / 重建时一次性反序列化，避免 402 个 chunk 的 SQL roundtrip
   - 不存：原始 content（防止主键大对象重复存储，重建时 SQL 仍可校验 chunk 是否存在）
 """
-from sqlalchemy import String, DateTime, Integer, JSON
+from sqlalchemy import String, DateTime, Integer
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 from sqlalchemy.sql import func
 
@@ -42,14 +43,22 @@ class BM25IndexState(Base):
 
     # 单例主键：永远只有一行
     singleton_id: Mapped[str] = mapped_column(
-        String(20), primary_key=True, default="singleton"
+        String(20), primary_key=True, default="singleton", server_default="singleton"
     )
-    # JSONB 快照（见模块 docstring 描述的格式）
-    state: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    # JSONB 快照（见模块 docstring 描述的格式）。
+    #
+    # 2026-09-22 修正：原先写的是 `JSON`（→ PG `json`），而 ensure_schema() 里的
+    # 裸 DDL 写的是 `JSONB`。两者并不等价（jsonb 可建 GIN 索引、去重键、比较更快，
+    # 且这是模块 docstring 与应用文档一直声称的类型）。更隐蔽的是：create_all 先于
+    # 裸 DDL 执行，所以新库拿到的是 ORM 版本的 `json`，而裸 DDL 的 `IF NOT EXISTS`
+    # 直接失效、成为死代码 —— 也就是说「文档说 JSONB、旧库是 JSONB、新库是 JSON」
+    # 三种口径并存。这里统一为 JSONB，与文档和裸 DDL 对齐（本项目 Postgres 专用，
+    # 无 SQLite 兼容负担；测试全部使用替身对象，不建真表）。
+    state: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False, server_default="{}")
     # 元数据（便于运维观察，不参与重建）
-    chunk_count: Mapped[int] = mapped_column(Integer, default=0)
-    total_tokens: Mapped[int] = mapped_column(Integer, default=0)
-    schema_version: Mapped[int] = mapped_column(Integer, default=1)
+    chunk_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    total_tokens: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    schema_version: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
     saved_at: Mapped[DateTime] = mapped_column(DateTime, server_default=func.now(), onupdate=func.now())
 
     def __repr__(self):

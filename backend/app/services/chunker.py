@@ -199,10 +199,11 @@ class DocumentChunker:
         """固定长度截断 + 重叠（兜底策略）"""
         segments = []
         start = 0
-        while start < len(text):
-            end = start + self.chunk_size
+        text_len = len(text)
+        while start < text_len:
+            end = min(start + self.chunk_size, text_len)
             # 尝试在句号/换行处断开
-            if end < len(text):
+            if end < text_len:
                 break_point = text.rfind("。", start, end)
                 if break_point == -1 or break_point < start + self.min_chunk_size:
                     break_point = text.rfind("\n", start, end)
@@ -211,14 +212,18 @@ class DocumentChunker:
                 else:
                     break_point += 1  # 包含句号
             else:
-                break_point = len(text)
+                break_point = text_len
 
             segment = text[start:break_point].strip()
             if segment:
                 segments.append(segment)
-            start = break_point - self.overlap
-            if start < 0:
-                start = 0
+
+            # 已切到文本末尾，直接退出，避免 start 回退到 text_len - overlap 造成死循环
+            if break_point == text_len:
+                break
+
+            # 保底前进：万一 break_point 没推进（例如文本极短或全空白），至少前进 1 字符
+            start = max(start + 1, break_point - self.overlap)
         return segments
 
     @staticmethod
