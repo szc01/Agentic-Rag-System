@@ -16,7 +16,8 @@ class CitationItem(BaseModel):
 class ChatMessage(BaseModel):
     """对话消息（SSE 流式 & 多轮历史用）"""
     role: str  # user / assistant / system
-    content: str
+    # 与 history_max_chars_per_message 对齐：前端超长答案需先裁剪再发送
+    content: str = Field(..., max_length=2000)
     citations: list[CitationItem] = []
     confidence_score: float = 0.0
 
@@ -28,7 +29,9 @@ class SearchRequest(BaseModel):
     use_agentic: bool = Field(default=True, description="是否使用多步 Agentic 检索")
     stream: bool = Field(default=False, description="是否 SSE 流式返回")
     history: list[ChatMessage] | None = Field(
-        default=None, description="多轮对话历史（最近的 user/assistant 消息，用于指代消解）"
+        default=None,
+        max_length=50,
+        description="多轮对话历史（最近的 user/assistant 消息，用于指代消解）",
     )
     thread_id: Optional[str] = Field(
         default=None,

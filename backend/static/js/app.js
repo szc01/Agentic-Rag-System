@@ -97,6 +97,7 @@
   };
   // 多轮对话状态：每轮完整记录（问题/答案/引用/置信度/耗时/反馈），localStorage 持久化
   const MAX_HISTORY_TURNS = 4;   // 带给后端做指代消解的历史轮数上限
+  const MAX_HISTORY_CHARS = 2000; // 与后端 ChatMessage.content 的 max_length 对齐
   const STORAGE_KEY = 'agentic_rag_chat_v1';
   let turns = [];                // [{id, question, answer, citations, confidence, latency, queryLogId, feedback, agentic}]
   let currentTurnId = null;      // 正在流式渲染的 turn id
@@ -364,8 +365,12 @@
     const hist = [];
     const past = turns.slice(0, -1).slice(-MAX_HISTORY_TURNS);
     for (const t of past) {
-      hist.push({ role: 'user', content: t.question });
-      if (t.answer) hist.push({ role: 'assistant', content: t.answer });
+      // 后端 ChatMessage.content 上限 2000 字：超长答案必须先裁掉，
+      // 否则多轮请求会 422（答案越长越容易触发）。
+      hist.push({ role: 'user', content: String(t.question || '').slice(0, MAX_HISTORY_CHARS) });
+      if (t.answer) {
+        hist.push({ role: 'assistant', content: String(t.answer).slice(0, MAX_HISTORY_CHARS) });
+      }
     }
     return hist;
   }

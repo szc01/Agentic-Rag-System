@@ -14,6 +14,7 @@ from app.services.agents.retrieval import retrieval_agent
 from app.services.agents.critic import critic_agent
 from app.services.agents.synthesizer import synthesizer_agent
 from app.thread_ids import scoped_thread_id
+from app.utils.history import trim_history
 
 logger = logging.getLogger(__name__)
 
@@ -211,12 +212,16 @@ def get_compiled_graph():
 
 
 async def _load_session_history(thread_id: str) -> list[dict]:
-    """从 checkpointer 恢复指定会话的 history（跨请求多轮指代消解）。"""
+    """从 checkpointer 恢复指定会话的 history（跨请求多轮指代消解）。
+
+    读出来的历史按配置裁剪：checkpointer 里的快照可能来自旧版本或长会话，
+    不裁剪会让 prompt 与内存都无界增长。
+    """
     graph = get_compiled_graph()
     try:
         snap = await graph.aget_state({"configurable": {"thread_id": thread_id}})
         if snap and snap.values:
-            return list(snap.values.get("history") or [])
+            return trim_history(list(snap.values.get("history") or []))
     except Exception as e:
         logger.warning(f"从 checkpointer 恢复历史失败: {e}")
     return []
@@ -228,13 +233,20 @@ async def _save_session_turn(
     question: str,
     answer: str,
 ) -> None:
-    """把本轮问答追加进 history 并写回 checkpointer，供下一轮恢复。"""
+    """把本轮问答追加进 history 并写回 checkpointer，供下一轮恢复。
+
+    写入前 trim_history：只用「保留角色 + 截断」的裁剪逻辑，不调用
+    normalize_history，避免把已经存储的问答再次脱敏/改写。
+    """
     graph = get_compiled_graph()
     try:
-        updated = list(history or []) + [
-            {"role": "user", "content": question},
-            {"role": "assistant", "content": answer},
-        ]
+        updated = trim_history(
+            list(history or [])
+            + [
+                {"role": "user", "content": question},
+                {"role": "assistant", "content": answer},
+            ]
+        )
         await graph.aupdate_state(
             {"configurable": {"thread_id": thread_id}},
             {"history": updated},
@@ -277,10 +289,11 @@ async def _invoke_graph(
     raw_thread_id = thread_id if thread_id is not None else str(uuid.uuid4())
     effective_thread_id = scoped_thread_id(raw_thread_id, access_scope)
 
-    # 跨请求恢复会话历史（指代消解）
+    # 跨请求恢复会话历史（指代消解）；显式传入或从 checkpointer 读出的历史
+    # 都统一裁剪，保证直接调用 graph 的入口同样受上限约束。
     if history is None:
         history = await _load_session_history(effective_thread_id)
-    history = history or []
+    history = trim_history(history or [])
 
     config = {"configurable": {"db": db, "thread_id": effective_thread_id}}
 
@@ -436,10 +449,10 @@ async def run_agentic_query_stream(
         scoped_thread_id(thread_id, access_scope) if thread_id is not None else None
     )
 
-    # 跨请求恢复会话历史（与 _invoke_graph 保持一致）
+    # 跨请求恢复会话历史（与 _invoke_graph 保持一致）；显式/恢复的历史都要裁剪
     if history is None and effective_thread_id:
         history = await _load_session_history(effective_thread_id)
-    history = history or []
+    history = trim_history(history or [])
 
     # ── Planner ──────────────────────────────
     yield {"type": "status", "stage": "planning"}

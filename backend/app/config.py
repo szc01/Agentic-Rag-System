@@ -133,6 +133,11 @@ class Settings(BaseSettings):
     max_ingestion_attempts: int = 3
     ingestion_retry_base_seconds: float = 1.0
 
+    # === 多轮历史（checkpointer 与显式 history 共用的上限）===
+    history_max_messages: int = 8          # 最多保留多少条 user/assistant 消息
+    history_max_chars_per_message: int = 2000
+    history_max_total_chars: int = 8000
+
     # === 日志 / 监控 ===
     log_level: str = "INFO"
     log_format: str = "json"  # json / text

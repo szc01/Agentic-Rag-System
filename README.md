@@ -355,6 +355,8 @@ python scripts/eval_end_to_end.py --limit 66
 
 会话历史保存在**进程内** `InMemorySaver`：重启即丢，多 worker 部署时同一 `thread_id` 会按进程隔离（不保证命中同一份历史）。当前不承诺跨进程持久化，**Postgres checkpointer 未启用**（`CHECKPOINT_POSTGRES_URI` 配置项已移除，避免"配了 URI 就等于持久化"的误解）。
 
+历史长度由 `HISTORY_MAX_MESSAGES` / `HISTORY_MAX_CHARS_PER_MESSAGE` / `HISTORY_MAX_TOTAL_CHARS` 三条上限约束：写回 checkpointer 前、注入 Planner/Synthesizer 前都会裁剪，避免长会话把状态与 prompt 撑爆。
+
 ### PII、提示词注入与引用强校验
 
 - 文档入库前对手机号、身份证、邮箱、银行卡、API Key 等做脱敏，并记录 `pii_types`；

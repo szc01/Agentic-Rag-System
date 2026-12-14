@@ -222,6 +222,43 @@ class TestCheckpointerConfig:
         assert not hasattr(settings, "checkpoint_postgres_uri")
 
 
+class TestHistoryBounded:
+    """F14：checkpointer / 显式 history 进入编排前都必须被裁剪。"""
+
+    @pytest.mark.asyncio
+    async def test_many_turns_keep_last_8_messages(self):
+        from app import graph as G
+
+        seen: list[tuple[str, list | None]] = []
+        with _stub_agents(seen):
+            for i in range(6):
+                await G._invoke_graph(
+                    f"第{i}问", object(), thread_id="trim-session", access_scope=SCOPE_OWNER_1
+                )
+
+        assert all(h is not None and len(h) <= 8 for _, h in seen)
+        last = seen[-1][1]
+        assert "第0问" not in _contents(last)     # 最早一轮被丢弃
+        assert "第4问" in _contents(last)         # 上一轮仍保留
+
+    @pytest.mark.asyncio
+    async def test_long_history_is_bounded(self):
+        from app import graph as G
+
+        seen: list[tuple[str, list | None]] = []
+        history = [{"role": "user", "content": "x" * 3000} for _ in range(10)]
+        with _stub_agents(seen):
+            await G._invoke_graph(
+                "本轮", object(), history=history, thread_id="long-session",
+                access_scope=SCOPE_OWNER_1,
+            )
+
+        received = seen[0][1]
+        assert len(received) <= 8
+        assert all(len(m["content"]) <= 2000 for m in received)
+        assert sum(len(m["content"]) for m in received) <= 8000
+
+
 class TestGraphBoundaryValidatesThreadId:
     """F01 / R1-1：graph 是唯一写 checkpointer 的地方，必须自己校验原始 thread_id。
 
