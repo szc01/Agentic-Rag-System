@@ -276,9 +276,12 @@ async def _invoke_graph(
 
     graph = get_compiled_graph()
 
-    # 如果调用方没传会话 ID，自动生成一个；LangGraph 1.x 在 compile(checkpointer=...)
-    # 后要求 config["configurable"]["thread_id"] 必须存在，否则会报 KeyError。
-    raw_thread_id = thread_id or str(uuid.uuid4())
+    # 没传（None）才自动生成一次性会话 id；空串/非法值交给 scoped_thread_id 抛错。
+    # 用 `is not None` 而不是 `or`：`""` 是非法输入，不能被静默换成一个新会话，
+    # 否则调用方以为接上了旧会话，实际每次访问的都是全新对话。
+    # LangGraph 1.x 在 compile(checkpointer=...) 后要求 config["configurable"]
+    # ["thread_id"] 必须存在，所以 None 的情况必须在这里补一个。
+    raw_thread_id = thread_id if thread_id is not None else str(uuid.uuid4())
     effective_thread_id = scoped_thread_id(raw_thread_id, access_scope)
 
     # 跨请求恢复会话历史（指代消解）
@@ -434,9 +437,10 @@ async def run_agentic_query_stream(
     import time
     start_time = time.time()
 
-    # 与 _invoke_graph 共用同一套会话命名空间（租户 + 用户 + 原始 id）
+    # 与 _invoke_graph 共用同一套会话命名空间（租户 + 用户 + 原始 id）。
+    # None = 无状态单轮；空串/非法值仍然要走校验并抛错（不能退化成无状态）。
     effective_thread_id = (
-        scoped_thread_id(thread_id, access_scope) if thread_id else None
+        scoped_thread_id(thread_id, access_scope) if thread_id is not None else None
     )
 
     # 跨请求恢复会话历史（与 _invoke_graph 保持一致）

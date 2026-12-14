@@ -57,8 +57,10 @@ class RetrievalAgent:
         # 鉴权开启时必须带 scope：graph 会把 API/MCP 解析好的 scope 放进 state，
         # 这里为空说明编排入口漏传（或有人手工拼 state）。在向量化之前就拦住，
         # 既不白烧一次 embedding，也不会让 retriever 拿到 None 去查全库。
+        # 用 `not raw_scope` 而不是 `is None`：`{}` 同样说明上游把 scope 丢了
+        # （AccessScope.from_dict({}) → None），不能指望下游 retriever 兜底。
         raw_scope = state.get("access_scope")
-        if raw_scope is None and settings.auth_enabled:
+        if not raw_scope and settings.auth_enabled:
             raise RuntimeError("检索缺少 access_scope（鉴权开启时不允许全库检索）")
 
         sub_query = plan[idx]

@@ -349,6 +349,34 @@ class TestScopeRequiredWhenAuthEnabled:
             )
         assert embedded == [], "缺 scope 时不应先做向量化"
 
+    @pytest.mark.asyncio
+    async def test_retrieval_agent_refuses_empty_scope_dict(self, monkeypatch):
+        """R1-2：`{}` 与 None 同样危险。
+
+        `AccessScope.from_dict({})` 返回 None，retriever 层虽有 F07 兜底，但 agent
+        自己的门禁不能靠下游；空 dict 说明上游把 scope 丢了，必须就地拒绝。
+        """
+        from app import settings
+        from app.services.agents import retrieval as retrieval_mod
+        from app.services.agents.retrieval import RetrievalAgent
+        from app.services.agents.types import SubQuery
+
+        monkeypatch.setattr(settings, "auth_enabled", True)
+        embedded: list[str] = []
+        monkeypatch.setattr(
+            retrieval_mod,
+            "embedding_service",
+            SimpleNamespace(embed_query=lambda q: embedded.append(q) or [0.1] * 8),
+        )
+
+        agent = RetrievalAgent()
+        with pytest.raises(RuntimeError, match="access_scope"):
+            await agent.retrieve(
+                {"plan": [SubQuery("q")], "current_query_index": 0, "access_scope": {}},
+                object(),
+            )
+        assert embedded == [], "空 scope 时不应先做向量化"
+
 
 class TestRetryableIngestionJob:
     @pytest.mark.asyncio

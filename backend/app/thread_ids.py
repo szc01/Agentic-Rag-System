@@ -49,16 +49,25 @@ def _scope_field(access_scope, name: str, default=None):
 
 
 def scoped_thread_id(thread_id: str, access_scope) -> str:
-    """把原始 thread_id 拼成 checkpointer 的 thread key：``<principal>:<raw_id>``。
+    """校验并拼接 checkpointer 的 thread key：``<principal>:<raw_id>``。
 
     principal 的两种形态：
       · ``anonymous``                    —— demo_mode（鉴权关闭）或拿不到 owner_id；
       · ``<tenant>:u<owner_id>``         —— 已认证主体，租户段做字符净化。
 
-    注意：这里**不**做 validate。原始 id 的合法性由入口校验（REST 走 Pydantic
-    pattern，MCP 走 validate_thread_id → ToolError），这样非法值能在入口就变成
-    422 / 可读的 ToolError，而不是在写 checkpointer 时抛一个没人处理的 ValueError。
+    **这里会做 validate**，不是可选的「入口已经校验过了所以跳过」：
+    拼接结果就是最终写进 checkpointer 的 key，而 graph 是唯一写 checkpointer 的地方。
+    直接调用 `run_agentic_query` / `_invoke_graph` / `run_agentic_query_stream` 的路径
+    （脚本、内部编排、将来新增的入口）没有任何别的闸门，一旦这里不校验，含 `:` 或
+    换行的字符串会原样变成 key —— 既破坏命名空间结构，又能靠构造分隔符去撞别人的
+    会话。入口层（REST pattern → 422 / MCP validate → ToolError）是"更早、更友好"的
+    提示，不是唯一防线。
+
+    Raises:
+        ValueError: thread_id 不是 1-128 位 [A-Za-z0-9._-]。
     """
+    validate_thread_id(thread_id)
+
     demo_mode = bool(_scope_field(access_scope, "demo_mode", False))
     owner_id = _scope_field(access_scope, "owner_id", None)
 

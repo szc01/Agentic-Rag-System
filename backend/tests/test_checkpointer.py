@@ -196,6 +196,73 @@ class TestThreadNamespaceIsolation:
         assert "这是答案" in _contents(seen[1][1])
 
 
+class TestGraphBoundaryValidatesThreadId:
+    """F01 / R1-1：graph 是唯一写 checkpointer 的地方，必须自己校验原始 thread_id。
+
+    入口（REST 422 / MCP ToolError）只是第一道闸；直接调用 run_agentic_query、
+    _invoke_graph、run_agentic_query_stream 的路径（脚本、内部调用、未来的新入口）
+    只能靠 graph 这层兜住。空串同样必须报错——把它当成"没传"会静默换一个新的
+    会话 key，调用方以为接上了旧会话，实际每次都是全新对话。
+    """
+
+    @pytest.mark.asyncio
+    async def test_invoke_graph_rejects_illegal_thread_id(self):
+        from app import graph as G
+
+        seen: list[tuple[str, list | None]] = []
+        with _stub_agents(seen):
+            with pytest.raises(ValueError) as exc:
+                await G._invoke_graph("q", object(), thread_id="a:b", access_scope=SCOPE_OWNER_1)
+        assert "thread_id" in str(exc.value)
+        assert seen == [], "非法 id 不应进入编排"
+
+    @pytest.mark.asyncio
+    async def test_invoke_graph_rejects_empty_thread_id_without_faking_a_session(self, monkeypatch):
+        """空串是非法值，不能被 `or uuid4()` 吞成一个新会话。"""
+        from app import graph as G
+
+        touched: list[str] = []
+
+        async def spy_load(thread_id):
+            touched.append(f"load:{thread_id}")
+            return []
+
+        async def spy_save(thread_id, history, question, answer):
+            touched.append(f"save:{thread_id}")
+
+        monkeypatch.setattr(G, "_load_session_history", spy_load)
+        monkeypatch.setattr(G, "_save_session_turn", spy_save)
+
+        seen: list[tuple[str, list | None]] = []
+        with _stub_agents(seen):
+            with pytest.raises(ValueError) as exc:
+                await G._invoke_graph("q", object(), thread_id="", access_scope=SCOPE_OWNER_1)
+
+        assert "thread_id" in str(exc.value)
+        assert touched == [], f"空 thread_id 不应读写任何会话：{touched}"
+        assert seen == []
+
+    @pytest.mark.asyncio
+    async def test_stream_rejects_illegal_thread_id(self):
+        from app import graph as G
+
+        with pytest.raises(ValueError):
+            async for _ in G.run_agentic_query_stream(
+                "q", object(), thread_id="", access_scope=SCOPE_OWNER_1
+            ):
+                pass
+
+    @pytest.mark.asyncio
+    async def test_no_thread_id_still_creates_an_ephemeral_session(self):
+        """没传（None）才是"自动生成一次性会话"，这条既有语义不能被上面的收紧改掉。"""
+        from app import graph as G
+
+        seen: list[tuple[str, list | None]] = []
+        with _stub_agents(seen):
+            await G._invoke_graph("q", object(), thread_id=None, access_scope=SCOPE_OWNER_1)
+        assert len(seen) == 1
+
+
 class TestThreadIdValidation:
     """F01：thread_id 只允许安全字符，`:` 是命名空间分隔符，必须禁止。"""
 
@@ -229,6 +296,22 @@ class TestThreadIdValidation:
         assert scoped_thread_id(
             "t", {"tenant_id": "tenant-a", "owner_id": None, "is_admin": True, "demo_mode": False}
         ) == "anonymous:t"
+
+    @pytest.mark.parametrize("bad", ["a:b", "", "with space", "x" * 129, "含中文"])
+    def test_scoped_thread_id_rejects_illegal_values(self, bad):
+        """拼接函数自身必须校验。
+
+        graph 是唯一写 checkpointer 的地方，任何绕过入口（直接调 run_agentic_query /
+        _invoke_graph）的路径都只能靠这里兜住；否则非法 id 会直接变成 thread key。
+        """
+        from app.thread_ids import scoped_thread_id
+
+        with pytest.raises(ValueError):
+            scoped_thread_id(bad, None)
+        with pytest.raises(ValueError):
+            scoped_thread_id(
+                bad, {"tenant_id": "t", "owner_id": 1, "is_admin": False, "demo_mode": False}
+            )
 
     def test_scoped_thread_id_uses_tenant_and_owner(self):
         from app.access import AccessScope
