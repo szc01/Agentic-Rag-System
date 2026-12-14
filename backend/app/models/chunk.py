@@ -13,6 +13,14 @@ class Chunk(Base):
     __tablename__ = "chunks"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    tenant_id: Mapped[str] = mapped_column(
+        String(64), default="default", server_default="default", index=True,
+        comment="租户 ID（与文档一致，便于向量检索直接过滤）",
+    )
+    owner_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True,
+        comment="文档所有者快照",
+    )
     document_id: Mapped[int] = mapped_column(
         Integer, ForeignKey("documents.id", ondelete="CASCADE"), nullable=False, index=True
     )

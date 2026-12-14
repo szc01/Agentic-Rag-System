@@ -72,3 +72,4 @@ markdown>=3.7
 
 # === Docker / 部署 ===
 gunicorn>=23.0.0
+prometheus-client>=0.21.0

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from typing import Optional
+from app.security_guard import detect_prompt_injection, redact_pii
 
 
 def normalize_history(history) -> list[dict]:
@@ -20,7 +21,12 @@ def normalize_history(history) -> list[dict]:
         else:
             role = getattr(item, "role", "user")
             content = getattr(item, "content", "")
-        if role and content:
+        if role not in ("user", "assistant"):
+            continue
+        content = redact_pii(str(content)).text
+        if detect_prompt_injection(content):
+            content = "[已移除可疑指令内容]"
+        if content:
             normalized.append({"role": role, "content": content})
     return normalized
 

@@ -29,19 +29,25 @@ uvicorn 的 `import_from_string` 走的是 `importlib.import_module` + `getattr`
 `create_app()`；`app` 这个模块属性始终是「首次访问时构造并缓存的单例」。
 """
 import sys
+import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Optional
 
-from fastapi import Depends, FastAPI
+from fastapi import Depends, FastAPI, Request
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
+from sqlalchemy import text
 
 from app.config import settings
 from app.database import AsyncSessionLocal, engine, ensure_schema
 from app.middleware import RequestTimingMiddleware
+from app.logging_config import configure_logging
 from app.security import get_current_user, require_admin
+from app.security_guard import PromptInjectionError
+
+logger = logging.getLogger(__name__)
 
 # 纯静态前端目录（backend/static/）
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
@@ -56,6 +62,7 @@ MCPAuthMiddleware = None
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """应用生命周期：建表 + 种子管理员 + MCP session manager 初始化，关闭时释放。"""
+    configure_logging()
     await ensure_schema()
 
     # 鉴权开启时：先过启动护栏（拒绝占位密钥/默认口令），再幂等创建默认管理员
@@ -117,6 +124,11 @@ def create_app() -> FastAPI:
         version="1.1.0",
         lifespan=lifespan,
     )
+
+    @app.exception_handler(PromptInjectionError)
+    async def prompt_injection_handler(_request, exc: PromptInjectionError):
+        return JSONResponse(status_code=400, content={"detail": str(exc)})
+
     app.state.mcp_starlette_app = mcp_starlette_app
 
     # 先注册 Timing 再注册 CORS：add_middleware 是 insert(0)，后添加的位于最外层，
@@ -157,6 +169,31 @@ def create_app() -> FastAPI:
     @app.get("/api/health")
     async def health_check():
         return {"status": "ok", "version": "1.1.0"}
+
+    @app.get("/api/ready")
+    async def readiness_check():
+        try:
+            async with AsyncSessionLocal() as session:
+                await session.execute(text("SELECT 1"))
+        except Exception as exc:
+            logger.exception("readiness database check failed")
+            return JSONResponse(
+                status_code=503,
+                content={"status": "not_ready", "database": "unavailable"},
+            )
+        return {"status": "ready", "database": "ok"}
+
+    @app.get("/metrics", include_in_schema=False)
+    async def prometheus_metrics(request: Request):
+        if not settings.metrics_enabled:
+            return JSONResponse(status_code=404, content={"detail": "metrics disabled"})
+        if settings.metrics_token and request.headers.get("x-metrics-token") != settings.metrics_token:
+            return JSONResponse(status_code=401, content={"detail": "invalid metrics token"})
+        try:
+            from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
+        except ImportError:
+            return JSONResponse(status_code=503, content={"detail": "prometheus-client not installed"})
+        return Response(content=generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
     # MCP Server 挂载（放最后，避免路径冲突）。挂的是包了一层 Bearer 鉴权的
     # mcp_mount_app。stdio 模式下 stdout 是 JSON-RPC 通道，因此启动信息一律走 stderr

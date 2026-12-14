@@ -108,6 +108,7 @@ class HybridRetriever:
         self._doc_lengths: dict[int, int] = {}              # chunk_id -> token 数
         self._doc_freq: dict[str, int] = {}                 # term -> 含该词的 chunk 数
         self._chunk_ids: set[int] = set()
+        self._chunk_scopes: dict[int, tuple[str, int | None]] = {}
         self._total_tokens: int = 0
         self._idf: dict[str, float] = {}
         self._idf_dirty: bool = False
@@ -115,6 +116,7 @@ class HybridRetriever:
 
         # Reranker（lazy load）
         self._reranker = None
+        self._reranker_load_lock = asyncio.Lock()
 
     # ── 索引管理 ──────────────────────────────
     # Okapi BM25 参数（与 rank_bm25.BM25Okapi 默认值一致，保证打分公式不变）
@@ -126,7 +128,12 @@ class HybridRetriever:
         """从 chunks 列表全量构建 BM25 倒排索引（首次加载 / 全量重建）。"""
         self._reset_index()
         for ch in chunks:
-            self._add_chunk(ch["chunk_id"], self._tokenize(ch["content"]))
+            self._add_chunk(
+                ch["chunk_id"],
+                self._tokenize(ch["content"]),
+                tenant_id=ch.get("tenant_id", "default"),
+                owner_id=ch.get("owner_id"),
+            )
         self._index_built = True
         self._idf_dirty = True
         logger.info(f"BM25 索引构建完成，共 {len(self._chunk_ids)} 个分片")
@@ -157,7 +164,12 @@ class HybridRetriever:
         await self.ensure_index(db)
         changed = False
         for ch in chunks:
-            changed |= self._add_chunk(ch["chunk_id"], self._tokenize(ch["content"]))
+            changed |= self._add_chunk(
+                ch["chunk_id"],
+                self._tokenize(ch["content"]),
+                tenant_id=ch.get("tenant_id", "default"),
+                owner_id=ch.get("owner_id"),
+            )
         self._index_built = True
         if changed:
             self._idf_dirty = True
@@ -183,12 +195,20 @@ class HybridRetriever:
         self._doc_lengths = {}
         self._doc_freq = {}
         self._chunk_ids = set()
+        self._chunk_scopes = {}
         self._total_tokens = 0
         self._idf = {}
         self._idf_dirty = True
         self._index_built = False
 
-    def _add_chunk(self, chunk_id: int, tokens: list[str]) -> bool:
+    def _add_chunk(
+        self,
+        chunk_id: int,
+        tokens: list[str],
+        *,
+        tenant_id: str = "default",
+        owner_id: int | None = None,
+    ) -> bool:
         """往倒排索引插入一个 chunk；已存在则跳过（幂等），返回是否发生变化。"""
         if chunk_id in self._chunk_ids:
             return False
@@ -199,6 +219,7 @@ class HybridRetriever:
         self._doc_lengths[chunk_id] = len(tokens)
         self._total_tokens += len(tokens)
         self._chunk_ids.add(chunk_id)
+        self._chunk_scopes[chunk_id] = (tenant_id or "default", owner_id)
         for t, tf in freqs.items():
             self._postings.setdefault(t, {})[chunk_id] = tf
             self._doc_freq[t] = self._doc_freq.get(t, 0) + 1
@@ -210,6 +231,7 @@ class HybridRetriever:
         if freqs is None:
             return False
         self._chunk_ids.discard(chunk_id)
+        self._chunk_scopes.pop(chunk_id, None)
         self._total_tokens -= self._doc_lengths.pop(chunk_id, 0)
         for t, tf in freqs.items():
             post = self._postings.get(t)
@@ -274,9 +296,19 @@ class HybridRetriever:
         from sqlalchemy import select
         from app.models.chunk import Chunk
 
-        result = await db.execute(select(Chunk.id, Chunk.content))
+        result = await db.execute(
+            select(Chunk.id, Chunk.content, Chunk.tenant_id, Chunk.owner_id)
+        )
         rows = result.all()
-        return [{"chunk_id": r.id, "content": r.content} for r in rows]
+        return [
+            {
+                "chunk_id": r.id,
+                "content": r.content,
+                "tenant_id": r.tenant_id,
+                "owner_id": r.owner_id,
+            }
+            for r in rows
+        ]
 
     def _tokenize(self, text: str) -> list[str]:
         """中文分词（jieba 精确模式 + 停用词过滤）；英文/数字/下划线按词切分。
@@ -323,6 +355,7 @@ class HybridRetriever:
         top_k: int | None = None,
         mode: str = "hybrid",
         enhance: str = "auto",
+        access_scope=None,
     ) -> list[RetrievalResult]:
         """
         执行检索，返回排序后的结果列表。
@@ -348,7 +381,9 @@ class HybridRetriever:
         # 查询增强（rewrite / hyde）：在进入单次检索前按开关分派
         use_rewrite, use_hyde = self._resolve_enhance(enhance)
         if use_rewrite:
-            return await self._search_with_rewrite(query, query_embedding, db, k, mode)
+            return await self._search_with_rewrite(
+                query, query_embedding, db, k, mode, access_scope=access_scope
+            )
         if use_hyde:
             hypo_emb = await self._hyde_embedding(query)
             if hypo_emb:
@@ -362,13 +397,15 @@ class HybridRetriever:
 
         # 1. BM25 稀疏检索（mode="vector" 时跳过）
         bm25_results = (
-            self._bm25_search(query, candidate_k * 2)
+            self._bm25_search(query, candidate_k * 2, access_scope=access_scope)
             if self._index_built and mode != "vector" else []
         )
 
         # 2. 向量稠密检索（mode="bm25" 时跳过；pgvector 余弦距离，走 HNSW 索引）
         vector_results = (
-            await self._vector_search(query_embedding, candidate_k * 2, db)
+            await self._vector_search(
+                query_embedding, candidate_k * 2, db, access_scope=access_scope
+            )
             if mode != "bm25" else []
         )
 
@@ -386,12 +423,22 @@ class HybridRetriever:
             db,
             bm25_map=dict(bm25_results),
             vector_map=dict(vector_results),
+            access_scope=access_scope,
         )
 
         # 5. Reranker 精排（对 top-N 候选重排后截断到 k）
         if self.reranker_enabled and len(results) > k:
             results = await self._safe_rerank(query, results, k)
 
+        try:
+            from app.metrics import RETRIEVAL_REQUESTS
+
+            RETRIEVAL_REQUESTS.labels(
+                mode,
+                "hit" if results[:k] else "empty",
+            ).inc()
+        except Exception:
+            pass
         return results[:k]
 
     def _resolve_enhance(self, enhance: str) -> tuple[bool, bool]:
@@ -412,6 +459,7 @@ class HybridRetriever:
         db,
         k: int,
         mode: str,
+        access_scope=None,
     ) -> list[RetrievalResult]:
         """查询改写：原始 query + LLM 改写变体分别召回（无精排），RRF 合并候选后统一精排。
 
@@ -429,14 +477,30 @@ class HybridRetriever:
         saved = self.reranker_enabled
         self.reranker_enabled = False  # 子查询召回不做精排
         try:
-            result_lists.append(await self.hybrid_search(
-                query, query_embedding, db, top_k=candidate_k, mode=mode, enhance="none"
-            ))
+            result_lists.append(
+                await self.hybrid_search(
+                    query,
+                    query_embedding,
+                    db,
+                    top_k=candidate_k,
+                    mode=mode,
+                    enhance="none",
+                    access_scope=access_scope,
+                )
+            )
             for q in variants:
                 emb = await asyncio.to_thread(embedding_service.embed_query, q)
-                result_lists.append(await self.hybrid_search(
-                    q, emb, db, top_k=candidate_k, mode=mode, enhance="none"
-                ))
+                result_lists.append(
+                    await self.hybrid_search(
+                        q,
+                        emb,
+                        db,
+                        top_k=candidate_k,
+                        mode=mode,
+                        enhance="none",
+                        access_scope=access_scope,
+                    )
+                )
         finally:
             self.reranker_enabled = saved
 
@@ -481,7 +545,12 @@ class HybridRetriever:
             return None
         return await asyncio.to_thread(embedding_service.embed_query, hypo)
 
-    def _bm25_search(self, query: str, top_k: int) -> list[tuple[int, float]]:
+    def _bm25_search(
+        self,
+        query: str,
+        top_k: int,
+        access_scope=None,
+    ) -> list[tuple[int, float]]:
         """BM25 检索：只对含查询词的候选 chunk 打分（倒排索引剪枝）。"""
         if not self._index_built:
             return []
@@ -494,6 +563,11 @@ class HybridRetriever:
             if post:
                 candidates.update(post.keys())
 
+        if access_scope is not None:
+            candidates = {
+                cid for cid in candidates
+                if access_scope.can_access(*self._chunk_scopes.get(cid, ("default", None)))
+            }
         scored = [(cid, self._bm25_score(tokens, cid)) for cid in candidates]
         scored = [(cid, s) for cid, s in scored if s > 0]
         scored.sort(key=lambda x: (-x[1], x[0]))  # 分数降序，同分按 chunk_id 升序（与旧实现一致）
@@ -504,18 +578,22 @@ class HybridRetriever:
         query_embedding: list[float],
         top_k: int,
         db,
+        access_scope=None,
     ) -> list[tuple[int, float]]:
         """pgvector 余弦相似度检索（ORDER BY <=> 可命中 HNSW vector_cosine_ops）"""
         from sqlalchemy import select
         from app.models.chunk import Chunk
 
         distance = Chunk.embedding.cosine_distance(query_embedding)
+        conditions = [Chunk.embedding.isnot(None)]
+        if access_scope is not None:
+            conditions.extend(access_scope.conditions(Chunk))
         stmt = (
             select(
                 Chunk.id,
                 (1 - distance).label("similarity"),
             )
-            .where(Chunk.embedding.isnot(None))
+            .where(*conditions)
             .order_by(distance)
             .limit(top_k)
         )
@@ -556,6 +634,7 @@ class HybridRetriever:
         db,
         bm25_map: dict[int, float],
         vector_map: dict[int, float],
+        access_scope=None,
     ) -> list[RetrievalResult]:
         """根据 chunk_id 列表回填 content / document_title / metadata。"""
         if not ranked:
@@ -566,10 +645,13 @@ class HybridRetriever:
         from app.models.document import Document
 
         ids = [cid for cid, _s in ranked]
+        conditions = [Chunk.id.in_(ids)]
+        if access_scope is not None:
+            conditions.extend(access_scope.conditions(Chunk))
         stmt = (
             select(Chunk, Document.title, Document.filename)
             .join(Document, Chunk.document_id == Document.id)
-            .where(Chunk.id.in_(ids))
+            .where(*conditions)
         )
         rows = (await db.execute(stmt)).all()
         row_map = {chunk.id: (chunk, title, filename) for chunk, title, filename in rows}
@@ -665,12 +747,21 @@ class HybridRetriever:
         无需再归一化。
         """
         if not self._reranker:
-            # 模型下载/加载是阻塞操作，丢线程池避免卡住事件循环
-            await asyncio.to_thread(self._load_reranker)
+            async with self._reranker_load_lock:
+                if not self._reranker:
+                    # 模型下载/加载是阻塞操作，丢线程池避免卡住事件循环
+                    await asyncio.to_thread(self._load_reranker)
 
         pairs = [[query, c.content] for c in candidates]
         # CrossEncoder 推理是 CPU/GPU 阻塞，丢线程池
-        scores = await asyncio.to_thread(self._reranker.predict, pairs)
+        from app.config import settings
+
+        scores = await asyncio.to_thread(
+            self._reranker.predict,
+            pairs,
+            batch_size=settings.rerank_batch_size,
+            show_progress_bar=False,
+        )
 
         for r, s in zip(candidates, scores):
             s = float(s)

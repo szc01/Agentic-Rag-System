@@ -3,6 +3,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Optional
+import re
+
+
+NO_CITATION_ANSWER = "根据当前知识库中的可检索资料，无法给出带可靠来源引用的回答。"
+
+
+class CitationValidationError(ValueError):
+    """Raised when an answer has missing or out-of-range citation markers."""
 
 
 @dataclass
@@ -84,3 +92,38 @@ def insert_citation_marks(answer: str, citations: list[dict]) -> str:
         return answer + ref_section
 
     return answer
+
+
+def enforce_citations(
+    answer: str,
+    citations: list,
+    source_chunks: list[dict],
+) -> tuple[str, list, bool]:
+    """Fail closed unless every answer citation maps to a retrieved chunk.
+
+    Returns ``(answer, normalized_citations, valid)``.  When validation fails,
+    the factual answer is replaced by a refusal so an uncited answer is never
+    returned to the caller as if it were trustworthy.
+    """
+    text = (answer or "").strip()
+    if not text:
+        return NO_CITATION_ANSWER, [], False
+
+    refs = sorted({int(n) for n in re.findall(r"\[(\d+)\]", text)})
+    if not refs:
+        return NO_CITATION_ANSWER, [], False
+    if any(ref < 1 or ref > len(source_chunks) for ref in refs):
+        return NO_CITATION_ANSWER, [], False
+
+    normalized = []
+    for ref in refs:
+        chunk = source_chunks[ref - 1]
+        normalized.append({
+            "chunk_id": chunk.get("chunk_id", 0),
+            "document_title": chunk.get("document_title", ""),
+            "section": (chunk.get("metadata") or {}).get("section", ""),
+            "content_snippet": (chunk.get("content") or "")[:100],
+        })
+    # A provider may return a citation object with no inline marker; the
+    # marker check above is the source of truth.
+    return text, normalized, bool(citations or normalized)

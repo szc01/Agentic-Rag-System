@@ -111,7 +111,9 @@ class _FakeRetriever:
         self.results = results if results is not None else []
         self.calls = []
 
-    async def hybrid_search(self, query, query_embedding, db, top_k=5):
+    async def hybrid_search(
+        self, query, query_embedding, db, top_k=5, access_scope=None
+    ):
         self.calls.append({"query": query, "top_k": top_k, "embedding_len": len(query_embedding)})
         return self.results
 
@@ -178,7 +180,9 @@ class TestToolHappyPaths:
     async def test_agentic_search_includes_confidence_trace_and_citations(self, monkeypatch):
         captured = {}
 
-        async def fake_run_agentic_query(question, db, thread_id=None):
+        async def fake_run_agentic_query(
+            question, db, thread_id=None, access_scope=None
+        ):
             captured.update(question=question, thread_id=thread_id)
             return {
                 "answer": "营收同比增长 12%。[1]",
@@ -207,7 +211,9 @@ class TestToolHappyPaths:
         assert captured == {"question": "营收如何", "thread_id": "anonymous:t-123"}
 
     async def test_agentic_search_without_citations_omits_citation_block(self, monkeypatch):
-        async def fake_run_agentic_query(question, db, thread_id=None):
+        async def fake_run_agentic_query(
+            question, db, thread_id=None, access_scope=None
+        ):
             return {"answer": "抱歉，知识库中没有相关信息。", "citations": [],
                     "trace": {}, "confidence_score": 0.0}
 
@@ -222,7 +228,7 @@ class TestToolHappyPaths:
     async def test_generate_report_returns_markdown_body(self, monkeypatch):
         captured = {}
 
-        async def fake_run_agentic_report(topic, depth, db):
+        async def fake_run_agentic_report(topic, depth, db, access_scope=None):
             captured.update(topic=topic, depth=depth)
             return {"answer": "# 调研报告\n\n## 摘要\n..."}
 
@@ -237,7 +243,7 @@ class TestToolHappyPaths:
     async def test_generate_report_clamps_depth(self, monkeypatch, requested, expected):
         captured = {}
 
-        async def fake_run_agentic_report(topic, depth, db):
+        async def fake_run_agentic_report(topic, depth, db, access_scope=None):
             captured["depth"] = depth
             return {"answer": "x"}
 
@@ -485,7 +491,9 @@ class TestThreadIdOwnership:
 
         seen: list[str] = []
 
-        async def fake_run_agentic_query(question, db, thread_id=None):
+        async def fake_run_agentic_query(
+            question, db, thread_id=None, access_scope=None
+        ):
             seen.append(thread_id)
             return {"answer": "ok", "citations": [], "trace": {}, "confidence_score": 1.0}
 
@@ -518,7 +526,9 @@ class TestThreadIdOwnership:
 
         captured = {}
 
-        async def fake_run_agentic_query(question, db, thread_id=None):
+        async def fake_run_agentic_query(
+            question, db, thread_id=None, access_scope=None
+        ):
             captured["thread_id"] = thread_id
             return {"answer": "ok", "citations": [], "trace": {}, "confidence_score": 1.0}
 
@@ -539,7 +549,9 @@ class TestThreadIdOwnership:
         """不传 thread_id 时不应凭空造出一个会话 key（保持单轮无状态语义）。"""
         captured = {}
 
-        async def fake_run_agentic_query(question, db, thread_id=None):
+        async def fake_run_agentic_query(
+            question, db, thread_id=None, access_scope=None
+        ):
             captured["thread_id"] = thread_id
             return {"answer": "ok", "citations": [], "trace": {}, "confidence_score": 1.0}
 

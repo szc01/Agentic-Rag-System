@@ -16,6 +16,10 @@ class User(Base):
     username: Mapped[str] = mapped_column(
         String(64), unique=True, nullable=False, index=True, comment="登录名"
     )
+    tenant_id: Mapped[str] = mapped_column(
+        String(64), default="default", server_default="default", index=True,
+        comment="租户 ID",
+    )
     password_hash: Mapped[str] = mapped_column(
         String(128), nullable=False, comment="bcrypt 哈希（hash_password 生成）"
     )

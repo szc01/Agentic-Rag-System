@@ -30,6 +30,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from app.config import settings
 from app.database import AsyncSessionLocal
 from app.security import user_from_token
+from app.access import AccessScope
 
 logger = logging.getLogger(__name__)
 
@@ -73,7 +74,7 @@ _ANONYMOUS_PRINCIPAL = "anonymous"
 _PRINCIPAL_SEP = ":"
 
 
-async def _caller_principal(ctx: "Context | None", db) -> str:
+async def _caller_user(ctx: "Context | None", db):
     """解析出**经过校验**的调用方用户名，用于给会话命名空间加归属前缀。
 
     为什么敢用请求头做身份：SDK 在 `Context.headers` 的 docstring 里明确警告
@@ -87,22 +88,41 @@ async def _caller_principal(ctx: "Context | None", db) -> str:
     「Context is not available outside of a request」），同样退回匿名。
     """
     if ctx is None:
-        return _ANONYMOUS_PRINCIPAL
+        return None
     try:
         headers = ctx.headers
     except ValueError:
-        return _ANONYMOUS_PRINCIPAL
+        return None
     if not headers:
-        return _ANONYMOUS_PRINCIPAL
+        return None
 
     auth = headers.get("authorization") or headers.get("Authorization") or ""
     if not auth.lower().startswith("bearer "):
-        return _ANONYMOUS_PRINCIPAL
+        return None
     try:
         user = await user_from_token(auth[7:].strip(), db)
     except HTTPException:
-        return _ANONYMOUS_PRINCIPAL
-    return user.username
+        return None
+    return user
+
+
+async def _caller_scope(ctx: "Context | None", db) -> AccessScope:
+    if not settings.auth_enabled:
+        return AccessScope()
+    user = await _caller_user(ctx, db)
+    if user is None:
+        raise ToolError("无法确认调用方身份，拒绝访问知识库")
+    return AccessScope(
+        tenant_id=user.tenant_id or "default",
+        owner_id=user.id,
+        is_admin=user.role == "admin",
+        demo_mode=False,
+    )
+
+
+async def _caller_principal(ctx: "Context | None", db) -> str:
+    user = await _caller_user(ctx, db)
+    return user.username if user is not None else _ANONYMOUS_PRINCIPAL
 
 
 # ── 工具 1：单轮混合检索 ──────────────────────────────────
@@ -115,7 +135,11 @@ async def _caller_principal(ctx: "Context | None", db) -> str:
         "返回 Top-K 相关分片及其来源文档。适合获取原始检索证据、调试检索质量。"
     ),
 )
-async def hybrid_search(query: str, top_k: int = 5) -> str:
+async def hybrid_search(
+    query: str,
+    top_k: int = 5,
+    ctx: Context | None = None,
+) -> str:
     """混合检索工具：query 为检索语句，top_k 为返回条数（1-20）。"""
     from app.services.embedding import embedding_service
     from app.services.retriever import retriever
@@ -125,8 +149,15 @@ async def hybrid_search(query: str, top_k: int = 5) -> str:
     top_k = max(1, min(int(top_k), 20))
 
     async with AsyncSessionLocal() as db:
+        scope = await _caller_scope(ctx, db)
         query_embedding = await asyncio.to_thread(embedding_service.embed_query, query)
-        results = await retriever.hybrid_search(query, query_embedding, db, top_k=top_k)
+        results = await retriever.hybrid_search(
+            query,
+            query_embedding,
+            db,
+            top_k=top_k,
+            access_scope=scope,
+        )
 
     if not results:
         return "（未检索到相关内容）"
@@ -168,6 +199,7 @@ async def agentic_search(
         raise ToolError(f"thread_id 过长（>{_MAX_THREAD_ID_CHARS} 字符）")
 
     async with AsyncSessionLocal() as db:
+        scope = await _caller_scope(ctx, db)
         # 会话归属隔离：thread_id 原本是客户端随意指定的字符串，直接当作
         # checkpointer 的 thread key 时，任何已认证调用方只要猜到/复用别人的
         # thread_id，就能读到对方的对话历史（LangGraph 会用同一 key 恢复 state）。
@@ -178,7 +210,12 @@ async def agentic_search(
             principal = await _caller_principal(ctx, db)
             effective_thread_id = f"{principal}{_PRINCIPAL_SEP}{thread_id}"
 
-        result = await run_agentic_query(question, db, thread_id=effective_thread_id)
+        result = await run_agentic_query(
+            question,
+            db,
+            thread_id=effective_thread_id,
+            access_scope=scope,
+        )
 
     answer = result.get("answer", "")
     citations = result.get("citations", [])
@@ -208,7 +245,11 @@ async def agentic_search(
         "（含摘要、多角度分析、带引用的结论）。depth 控制检索深度（1-5）。"
     ),
 )
-async def generate_report(topic: str, depth: int = 3) -> str:
+async def generate_report(
+    topic: str,
+    depth: int = 3,
+    ctx: Context | None = None,
+) -> str:
     """调研报告工具：topic 为主题，depth 为检索深度（1-5）。"""
     from app.graph import run_agentic_report
 
@@ -217,7 +258,8 @@ async def generate_report(topic: str, depth: int = 3) -> str:
     depth = max(1, min(int(depth), 5))
 
     async with AsyncSessionLocal() as db:
-        result = await run_agentic_report(topic, depth, db)
+        scope = await _caller_scope(ctx, db)
+        result = await run_agentic_report(topic, depth, db, access_scope=scope)
     return result.get("answer", "")
 
 
@@ -228,7 +270,7 @@ async def generate_report(topic: str, depth: int = 3) -> str:
     title="知识库统计",
     description="返回知识库概览：文档数、分片数。用于了解当前可检索的数据范围。",
 )
-async def knowledge_base_stats() -> str:
+async def knowledge_base_stats(ctx: Context | None = None) -> str:
     """知识库统计工具：无需参数。"""
     from sqlalchemy import func, select
 
@@ -236,8 +278,17 @@ async def knowledge_base_stats() -> str:
     from app.models.document import Document
 
     async with AsyncSessionLocal() as db:
-        doc_count = (await db.execute(select(func.count(Document.id)))).scalar_one()
-        chunk_count = (await db.execute(select(func.count(Chunk.id)))).scalar_one()
+        scope = await _caller_scope(ctx, db)
+        doc_count = (
+            await db.execute(
+                select(func.count(Document.id)).where(*scope.conditions(Document))
+            )
+        ).scalar_one()
+        chunk_count = (
+            await db.execute(
+                select(func.count(Chunk.id)).where(*scope.conditions(Chunk))
+            )
+        ).scalar_one()
     return f"文档数: {doc_count}\n分片数: {chunk_count}"
 
 

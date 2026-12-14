@@ -6,14 +6,38 @@
 """
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db
 from app.services.retriever import retriever
 from app.services.bm25_persistence import load_snapshot, save_snapshot, SCHEMA_VERSION
+from app.models.ingestion_job import IngestionJob
+from app.services.ingestion_jobs import run_ingestion_job
 
 router = APIRouter()
+
+
+@router.post("/ingestion_jobs/recover")
+async def recover_ingestion_jobs(
+    background_tasks: BackgroundTasks,
+    db: AsyncSession = Depends(get_db),
+):
+    """Re-enqueue queued/running jobs after a process restart."""
+    rows = (
+        await db.execute(
+            select(IngestionJob).where(
+                IngestionJob.status.in_(("queued", "running")),
+                IngestionJob.attempts < IngestionJob.max_attempts,
+            )
+        )
+    ).scalars().all()
+    for job in rows:
+        job.status = "queued"
+        background_tasks.add_task(run_ingestion_job, job.id)
+    await db.commit()
+    return {"recovered": len(rows), "job_ids": [job.id for job in rows]}
 
 
 @router.get("/bm25_status")
@@ -118,9 +142,19 @@ async def bm25_rebuild(db: AsyncSession = Depends(get_db)):
     from sqlalchemy import select
     from app.models.chunk import Chunk
 
-    result = await db.execute(select(Chunk.id, Chunk.content))
+    result = await db.execute(
+        select(Chunk.id, Chunk.content, Chunk.tenant_id, Chunk.owner_id)
+    )
     rows = result.all()
-    chunks = [{"chunk_id": r.id, "content": r.content} for r in rows]
+    chunks = [
+        {
+            "chunk_id": r.id,
+            "content": r.content,
+            "tenant_id": r.tenant_id,
+            "owner_id": r.owner_id,
+        }
+        for r in rows
+    ]
     retriever.build_bm25_index(chunks)
     # 3. 落盘
     ok = await save_snapshot(retriever, db)

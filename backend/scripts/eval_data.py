@@ -451,3 +451,27 @@ def build_eval_items() -> list[dict]:
 
 
 EVAL_ITEMS = build_eval_items()
+
+
+def build_e2e_eval_items() -> list[dict]:
+    """66 end-to-end QA samples with reference answers and expected evidence.
+
+    The retrieval benchmark intentionally has five derived variants per fact.
+    This smaller set is for answer correctness/citation/latency/cost evaluation:
+    three genuinely different query styles per fact (66 total).
+    """
+    items: list[dict] = []
+    for fact in FACTS:
+        for query_type in ("q_direct", "q_para", "q_neg"):
+            items.append({
+                "fact_id": fact["key"],
+                "doc": fact["doc"],
+                "category": query_type,
+                "query": fact[query_type],
+                "reference_answer": fact["statement"],
+                "expected_evidence": fact["key"],
+            })
+    return items
+
+
+E2E_EVAL_ITEMS = build_e2e_eval_items()

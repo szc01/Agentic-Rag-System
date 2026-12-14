@@ -258,6 +258,7 @@ async def _invoke_graph(
     max_iterations: int = MAX_ITERATIONS,
     history: list[dict] | None = None,
     thread_id: str | None = None,
+    access_scope: dict | None = None,
 ) -> tuple[dict, int]:
     """执行编排图，返回 (final_state, latency_ms)。
 
@@ -288,6 +289,7 @@ async def _invoke_graph(
             "history": history,
             "report_mode": report_mode,
             "max_iterations": max_iterations,
+            "access_scope": access_scope,
         },
         config=config,
     )
@@ -316,6 +318,7 @@ def _state_to_result(final_state: dict, latency_ms: int) -> dict:
             for c in final_state.get("citations", [])
         ],
         "confidence_score": max(0.0, min(1.0, final_state.get("confidence_score", 0.0))),
+        "citation_valid": bool(final_state.get("citation_valid", False)),
         "latency_ms": latency_ms,
         "trace": {
             "iterations": final_state.get("iterations", 0),
@@ -334,6 +337,7 @@ async def run_agentic_query(
     db,  # AsyncSession
     history: list[dict] | None = None,
     thread_id: str | None = None,
+    access_scope=None,
 ) -> dict:
     """
     一站式执行 Agentic RAG 查询。
@@ -348,7 +352,11 @@ async def run_agentic_query(
         包含 answer / citations / confidence_score / trace 的字典
     """
     final_state, latency_ms = await _invoke_graph(
-        question, db, history=history, thread_id=thread_id
+        question,
+        db,
+        history=history,
+        thread_id=thread_id,
+        access_scope=access_scope.to_dict() if access_scope else None,
     )
     result = _state_to_result(final_state, latency_ms)
 
@@ -366,6 +374,7 @@ async def run_agentic_report(
     topic: str,
     depth: int,
     db,  # AsyncSession
+    access_scope=None,
 ) -> dict:
     """
     执行 Agentic 调研报告编排（Synthesizer 走报告模式）。
@@ -380,7 +389,11 @@ async def run_agentic_report(
     """
     max_iterations = max(1, min(int(depth), 5))
     final_state, latency_ms = await _invoke_graph(
-        topic, db, report_mode=True, max_iterations=max_iterations
+        topic,
+        db,
+        report_mode=True,
+        max_iterations=max_iterations,
+        access_scope=access_scope.to_dict() if access_scope else None,
     )
     result = _state_to_result(final_state, latency_ms)
 
@@ -400,6 +413,7 @@ async def run_agentic_query_stream(
     db,  # AsyncSession
     history: list[dict] | None = None,
     thread_id: str | None = None,
+    access_scope=None,
 ):
     """
     Agentic 查询的流式变体：编排逻辑与 build_graph() 完全一致，
@@ -455,6 +469,9 @@ async def run_agentic_query_stream(
                 "critic_verdict": critic_verdict,
                 "iterations": iterations,
                 "max_iterations": max_iterations,
+                "access_scope": (
+                    access_scope.to_dict() if access_scope else None
+                ),
             }
             update = await retrieval_agent.retrieve(state, db)
             retrieved_chunks = update.get("retrieved_chunks", retrieved_chunks)
@@ -475,6 +492,7 @@ async def run_agentic_query_stream(
             "critic_verdict": critic_verdict,
             "iterations": iterations,
             "max_iterations": max_iterations,
+            "access_scope": access_scope.to_dict() if access_scope else None,
         }
         critic_result = await critic_agent.critique(state)
         critic_verdict = critic_result["critic_verdict"]
@@ -516,6 +534,7 @@ async def run_agentic_query_stream(
         "critic_verdict": critic_verdict,
         "iterations": iterations,
         "max_iterations": max_iterations,
+        "access_scope": access_scope.to_dict() if access_scope else None,
     }
     synth_result = None
     async for kind, payload in synthesizer_agent.synthesize_stream(final_state):
@@ -545,6 +564,7 @@ async def run_agentic_query_stream(
             for c in synth_result["citations"]
         ],
         "confidence_score": max(0.0, min(1.0, synth_result["confidence_score"])),
+        "citation_valid": bool(synth_result.get("citation_valid", False)),
         "latency_ms": latency_ms,
         "trace": {
             "iterations": iterations,

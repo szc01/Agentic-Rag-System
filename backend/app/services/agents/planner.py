@@ -10,6 +10,7 @@ from langchain_openai import ChatOpenAI
 
 from app.config import settings
 from app.services.agents.types import SubQuery, GraphState
+from app.usage import record_llm_usage
 
 logger = logging.getLogger(__name__)
 
@@ -93,6 +94,7 @@ class PlannerAgent:
         ]
 
         response = await self.llm.ainvoke(messages)
+        record_llm_usage(response, settings.llm_model)
         raw_text = response.content.strip()
 
         # 解析 JSON（处理可能的 markdown 代码块包裹）

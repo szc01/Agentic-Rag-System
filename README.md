@@ -1,42 +1,54 @@
 # Agentic RAG 企业智能搜索与自动调研系统
 
-基于 **多智能体 Agentic 编排 + 混合检索（BM25 + 向量 + Reranker）+ 引用溯源** 的企业级 RAG 平台。上传文档后即可自然语言问答，并自动生成带引用的结构化调研报告。
+> 多智能体 Agentic 编排（LangGraph）+ 混合检索（BM25 + 向量 + Reranker）+ 引用溯源 + MCP 工具集成
 
-> **技术栈**：FastAPI · LangGraph · PostgreSQL + pgvector · Redis · BGE（本地 Embedding / Reranker）· DeepSeek LLM · 原生 JS 前端
+## 成果速览
+
+| 维度 | 指标 |
+|---|---|
+| 检索准确率 | 完整管线 top-1 **74.55%**、MRR **0.7889**、nDCG@5 **0.8026**（四组消融验证） |
+| 查询增强效果 | LLM 改写使复杂查询 top-1 从 62.12% → 71.21%（**+9.09pt**） |
+| 生成质量 | RAGAS 上下文召回 **0.84**、精确度 **0.79**（44 样本） |
+| 端到端 QA | 66 条：正确率 **100%**、引用校验通过率 **100%**、P50 **5.35s**、平均成本 **¥0.0166/次**（本次关闭 Reranker） |
+| 性能治理 | Reranker 超时降级使 P99 从 3.13s → **1.63s**；BM25 快照冷启动提速 **~70×**（838ms→25ms） |
+| 安全隔离 | 租户/所有者过滤覆盖文档、BM25、向量检索、反馈、报告与看板；PII 脱敏与注入检测 |
+| 测试覆盖 | **214** 个 pytest 用例（含权限隔离、PII、注入、引用伪造、任务重试、MCP 端到端） |
+| 评测体系 | **110** 条检索题 + **66** 条端到端 QA + 切分策略对比 + RAGAS + 性能基准 |
+
+## 技术栈
+
+`FastAPI` · `LangGraph` · `PostgreSQL + pgvector` · `Redis` · `BGE（本地 Embedding / Reranker）` · `DeepSeek LLM` · `MCP SDK 2.x` · `Prometheus / Alertmanager` · `pytest / RAGAS` · `Docker Compose`
+
+## 项目亮点
+
+- **可扩展编排架构**：LangGraph StateGraph 编排四智能体（规划→检索→审查→综合），条件边实现审查不充分时自动追加子查询并回检的迭代循环；迭代计数器上限做防死循环兜底；支持同步 / SSE 流式 / 调研报告三种生成模式。
+
+- **混合检索与排序融合**：BM25（自研 jieba 倒排索引 + Okapi 打分）与 pgvector（HNSW + 余弦距离）双路召回，RRF 融合排名后用 CrossEncoder 精排；四组消融实验验证完整管线 top-1 达 74.55%，较单路最优提升 1.82pt。
+
+- **分层容错与降级治理**：精排三层防护——候选截断、超时硬护栏（wait_for）、降级回退（超时后按粗排分数返回 top-k）；BM25 索引 PG JSONB 快照持久化，三层一致性校验（版本号 / chunk_count / 反序列化）脱钩时自动 fallback 全量重建。
+
+- **请求可靠性治理**：JWT 引入令牌版本声明，改密后旧令牌立即失效；用户不存在时执行等价耗时 bcrypt 校验抹平时序差防枚举；启动护栏在开启鉴权但使用占位密钥/默认口令时拒绝启动（fail-fast）。
+
+- **工具集成安全隔离**：MCP 端点加 ASGI 鉴权中间件（复用业务侧令牌校验），会话 ID 加调用方归属前缀实现物理隔离；核心能力以标准 MCP 工具暴露（Streamable HTTP + stdio 双通道），外部 Agent 可发现并调用。
+
+- **可量化评测体系**：自建 110 条检索题 + 66 条端到端 QA，执行四组消融、切分策略对比、RAGAS、答案正确率、引用准确率、延迟和成本评测；214 个 pytest 用例覆盖检索降级、流式事件、权限隔离、PII、注入与 MCP 工具。
+
+- **租户/所有者数据隔离**：`tenant_id + owner_id` 下推到文档 CRUD、BM25 候选、pgvector WHERE、引用回填、反馈、报告和看板；用户 B 无法搜索、删除或反馈用户 A 的文档。
+
+- **可重试异步入库与可观测性**：上传返回持久化 `job_id`，失败指数退避重试，文档内容指纹去重、版本替换与失败补偿；JSON 结构化日志、request_id、Prometheus 指标和 Alertmanager 规则随 Docker Compose 一起启动。
 
 ---
 
-## ✨ 核心特性
+## 架构
 
-- **多智能体 Agentic RAG**：LangGraph 编排 `Planner → Retrieval → Critic → Synthesizer` 四智能体，Critic 判定信息充分性、不足自动补查，迭代上限防死循环。
-- **混合检索 + 查询增强**：BM25 稀疏检索（自研 jieba 倒排索引）+ pgvector 稠密检索（HNSW），RRF 融合 + BGE-Reranker 精排；支持 LLM 查询改写 / HyDE。
-- **可量化评测**：自建 110 条评测集 × 402 分片知识库，四组消融——完整管线 top-1 74.55%、MRR 0.7889、nDCG@5 0.8026；RAGAS 生成质量四指标。
-- **工程化完备**：BM25 索引持久化（PG JSONB 快照，冷启动提速 ~70×）、Reranker 超时降级 + Top-K 截断、检索性能基准、193 个 pytest 用例全绿（含 stdio 协议握手与 MCP 工具端到端）。
-- **JWT 鉴权**：bcrypt 密码哈希 + JWT（HS256），`AUTH_ENABLED=true` 一键启用，前端登录弹窗自动跟随 401。
-- **MCP 工具集成**：核心能力以标准 MCP 工具暴露（Streamable HTTP `/mcp` + stdio 双通道），外部 Agent 可发现并调用。
-- **完整业务闭环**：文档入库 → 多轮对话（指代消解）→ SSE 流式回答 → 引用溯源 → 自动调研报告（MD/PDF）→ 反馈看板。
-
----
-
-## 🏗️ 架构
-
-### 四模块（业务面）
-
-| 模块 | 路由前缀 | 职责 |
-|---|---|---|
-| 文档管理 | `/api/documents` | 上传 / 批量导入 / 列表 / 详情 / 删除 |
-| 搜索问答 | `/api/search` | 单轮检索、Agentic 问答、SSE 流式、反馈 |
-| 调研报告 | `/api/reports` | 后台生成报告、列表、Markdown / PDF 下载 |
-| 运营看板 | `/api/dashboard` | 统计、热点问题、低置信度队列、检索指标 |
-
-### 四智能体（Agent 编排面）
+### 四智能体编排
 
 ```mermaid
 flowchart LR
     Q[用户问题] --> P[Planner 问题分解]
     P --> R[Retrieval 混合检索]
     R --> C[Critic 充分性审查]
-    C -->|信息不足| R
+    C -->|信息不足·自动补查| R
     C -->|信息充分| S[Synthesizer 综合生成]
     S --> A[带引用答案 / 报告]
 ```
@@ -61,278 +73,154 @@ flowchart TB
         SEA["/api/search"]
         REP["/api/reports"]
         DASH["/api/dashboard"]
+        AUTH["JWT + tenant/owner AccessScope"]
+        READY["/api/ready + /metrics"]
     end
 
     subgraph Core[Agentic RAG 核心]
         GRAPH[LangGraph 编排图<br/>Planner → Retrieval → Critic → Synthesizer]
         RET[HybridRetriever<br/>BM25 + pgvector + RRF + Reranker]
         EMB[BGE Embedding / Reranker<br/>本地推理]
+        GUARD[PII 脱敏 + 注入边界 + 引用强校验]
+        JOBS[持久化入库任务<br/>指数退避重试 / 版本替换]
     end
 
     subgraph Store[存储]
         PG[(PostgreSQL + pgvector)]
         RD[(Redis)]
+        PROM[(Prometheus)]
     end
 
     SPA --> API
+    API --> AUTH
     API --> GRAPH
+    API --> JOBS
     GRAPH --> RET
     RET --> EMB
+    GRAPH --> GUARD
     RET --> PG
     RET -. "BM25 索引快照" .-> PG
+    JOBS --> PG
+    READY --> PROM
 ```
+
+### 四模块（业务面）
+
+| 模块 | 路由前缀 | 职责 |
+|---|---|---|
+| 文档管理 | `/api/documents` | 异步上传 / 任务状态 / 版本替换 / 列表 / 删除 |
+| 搜索问答 | `/api/search` | 单轮检索、Agentic 问答、SSE 流式、反馈 |
+| 调研报告 | `/api/reports` | 后台生成报告、列表、Markdown / PDF 下载 |
+| 运营看板 | `/api/dashboard` | 统计、热点问题、低置信度队列、检索指标 |
 
 ---
 
-## 🛠️ 技术栈
+## 快速开始
 
-| 层 | 技术 |
-|---|---|
-| Web 框架 | FastAPI · Uvicorn · SSE（sse-starlette） |
-| Agent 编排 | LangGraph · LangChain |
-| LLM | DeepSeek Chat（兼容任意 OpenAI 格式 API） |
-| 检索 | PostgreSQL + pgvector（HNSW）· 自研 BM25 倒排索引（jieba 分词）· sentence-transformers（BGE） |
-| 查询增强 | LLM 查询改写（rewrite）· HyDE 假设文档向量（默认关，可开关） |
-| 鉴权 | JWT（python-jose）· bcrypt 密码哈希 · `AUTH_ENABLED` 一键开关 |
-| MCP | 官方 `mcp` SDK 2.x · MCPServer · Streamable HTTP + stdio 双传输 |
-| 会话持久化 | LangGraph checkpointer（内存默认，可切 Postgres） |
-| 存储 | PostgreSQL · Redis |
-| 文档解析 | pdfplumber · python-docx · BeautifulSoup · html2text |
-| 报告导出 | python-markdown + Chrome headless（`--print-to-pdf`） |
-| 评测 | pytest · ragas（LLM-as-judge 生成质量四指标） |
-| 前端 | 原生 HTML / CSS / JS（无框架，手写 SSE 客户端与 Markdown 渲染） |
-
----
-
-## 📁 目录结构
-
-```
-agentic-rag-system/
-├── backend/
-│   ├── app/
-│   │   ├── api/                 # documents / search / report / dashboard / admin / auth 路由
-│   │   ├── services/
-│   │   │   ├── agents/          # planner / retrieval / critic / synthesizer
-│   │   │   ├── ingestion.py     # 解析 → 分片 → 向量化 → 入库
-│   │   │   ├── retriever.py     # 混合检索 + Reranker（增量 BM25 索引）
-│   │   │   ├── bm25_persistence.py  # BM25 索引 PG JSONB 快照
-│   │   │   ├── query_enhance.py # 查询改写 + HyDE
-│   │   │   ├── chunker.py       # 多策略智能分片
-│   │   │   ├── embedding.py     # BGE 向量化
-│   │   │   └── parser.py        # 文档解析
-│   │   ├── models/              # ORM（document / chunk / query_log / report / bm25_index_state / user）
-│   │   ├── schemas/             # Pydantic 模型
-│   │   ├── graph.py             # LangGraph 编排图 + 执行函数
-│   │   ├── mcp_server.py        # MCP Server：Streamable HTTP + stdio 双传输
-│   │   ├── security.py          # bcrypt 哈希 + JWT 签发/校验 + 鉴权依赖
-│   │   ├── middleware.py        # 请求耗时 / 状态码日志中间件
-│   │   ├── config.py            # 配置（.env / 环境变量）
-│   │   └── database.py          # 异步引擎 / 会话 / 建表建索引
-│   ├── alembic/                 # 数据库迁移（env.py 从 settings 读 URL；支持离线 --sql）
-│   ├── alembic.ini
-│   ├── scripts/                 # 评测脚本（eval_data / eval_retrieval / eval_ragas / benchmark）
-│   ├── static/                  # 前端 SPA
-│   ├── tests/                   # pytest（193 用例；stdio_session.py 是 stdio 用例的交互助手）
-│   └── output/                  # 评测结果
-├── scripts/                     # e2e 脚本、run_pytest.py、verify_*.py、init-db.sql
-├── docs/                        # 部署文档
-├── docker-compose.yml           # PostgreSQL + pgvector + Redis
-├── requirements.txt
-└── .env.example
-```
-
----
-
-## 🚀 快速开始
-
-### 1. 启动依赖（PostgreSQL + pgvector + Redis）
-
-```bash
-docker compose up -d
-```
-
-首次启动会拉取 `pgvector/pgvector:pg16` 与 `redis:7-alpine`，并执行 `scripts/init-db.sql` 创建扩展。
-
-### 2. 配置环境变量
+### 1. 一键启动完整栈
 
 ```bash
 cp .env.example .env
-# 编辑 .env：至少填写 DEEPSEEK_API_KEY；其余默认值即可本地跑通
+# 编辑 .env：至少填写 OPENAI_API_KEY；生产再配置 JWT_SECRET / ADMIN_PASSWORD
+docker compose up -d --build
 ```
 
-### 3. 安装依赖
+服务地址：
+
+- 应用：<http://localhost:8000>
+- 就绪检查：<http://localhost:8000/api/ready>
+- Prometheus：<http://localhost:9090>
+- Alertmanager：<http://localhost:9093>
+
+### 2. 本地开发模式
 
 ```bash
+docker compose up -d postgres redis
 python -m venv .venv
 # Windows: .venv\Scripts\activate   |   macOS/Linux: source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
-> 若本机连不上 huggingface.co，先设置镜像：`export HF_ENDPOINT=https://hf-mirror.com`。首次运行会自动下载 BGE embedding / reranker 模型（约 1.5GB）。
+> 若本机连不上 huggingface.co，设置镜像：`export HF_ENDPOINT=https://hf-mirror.com`。首次运行自动下载 BGE Embedding 与 Reranker（合计约 2.3GB）。
 
-### 4. 启动服务
+### 3. 启动服务
 
 ```bash
 cd backend
 python -m uvicorn app:app --port 8000
 ```
 
-浏览器打开 <http://localhost:8000>（前端 SPA），API 前缀 `/api`，健康检查 <http://localhost:8000/api/health>。
+浏览器打开 <http://localhost:8000>，API 前缀 `/api`。`/api/health` 只表示进程存活，
+`/api/ready` 会实际检查数据库连接。
 
-> 模型已缓存时可用离线模式：`HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 python -m uvicorn app:app --port 8000`。
-
----
-
-## 📖 API 一览
-
-| 方法 | 路径 | 说明 |
-|---|---|---|
-| GET | `/api/health` | 健康检查 |
-| POST | `/api/documents/upload` | 上传单个文档并入库 |
-| POST | `/api/documents/upload-batch` | 批量上传 |
-| GET | `/api/documents` | 分页文档列表 |
-| GET | `/api/documents/{id}` | 文档详情 |
-| DELETE | `/api/documents/{id}` | 删除文档及分片 |
-| GET | `/api/search` | 同步搜索 |
-| POST | `/api/search/chat` | 问答（支持 `history` / `thread_id` 多轮） |
-| POST | `/api/search/chat/stream` | SSE 流式问答 |
-| POST | `/api/search/feedback` | 提交反馈 |
-| POST | `/api/reports/generate` | 创建后台报告 |
-| GET | `/api/reports` | 报告列表 |
-| GET | `/api/reports/{id}/download` | 下载报告（`fmt=markdown` / `fmt=pdf`） |
-| GET | `/api/dashboard/stats` | 知识库统计 |
-| GET | `/api/dashboard/hot-queries` | 热点问题 |
-| GET | `/api/dashboard/low-confidence` | 低置信度队列 |
-| GET | `/api/dashboard/metrics` | 检索性能指标 |
-| GET | `/api/admin/bm25_status` | BM25 索引状态（内存 / PG 快照一致性） |
-| POST | `/api/admin/bm25_rebuild` | 全量重建 BM25 索引并落盘（**需 admin 角色**） |
-| POST | `/api/auth/login` | 登录换取 JWT（免鉴权；失败 5 次/分钟锁定为 429） |
-| GET | `/api/auth/me` | 当前登录用户（前端校验令牌） |
-| POST | `/api/auth/change-password` | 修改当前用户密码（校验原密码） |
-| POST | `/mcp/` | MCP Server（Streamable HTTP）：initialize / tools/list / tools/call |
-| GET | `/mcp/` | MCP Server SSE 下行流通道（同端点，`Accept: text/event-stream`） |
-
-### 鉴权（JWT + bcrypt）
-
-- 默认 `AUTH_ENABLED=false`：本地演示免登录，行为与旧版完全一致。
-- 置 `AUTH_ENABLED=true` 后，只有 `/api/health` 与 `/api/auth/login`（换取令牌入口）保持免鉴权，
-  其余全部 `/api/*` 业务接口（含 `/api/auth/me`、`/api/auth/change-password`）与 `/mcp/` 端点
-  都需要 `Authorization: Bearer <token>`；`/api/admin/*` 额外要求 `admin` 角色（`require_admin`）。
-- 启动时自动种子管理员（`ADMIN_USERNAME` / `ADMIN_PASSWORD`）。**开启鉴权后若仍是默认口令
-  `admin123` 或占位符 `JWT_SECRET`，应用直接拒绝启动**（fail-fast 护栏，不只是 warning）。
-- 密码只存 bcrypt 哈希（直用 bcrypt 库，避开 passlib 与 bcrypt≥4.1 兼容问题）；口令统一截断到
-  bcrypt 的 72 字节上限（中文约 24 字），超长口令不会导致启动/建用户失败。
-- **bcrypt 单次约 0.2s（cost 12）**，登录与种子均放线程池执行，不阻塞事件循环（否则一次登录会卡住
-  所有并发请求）。
-  > 更正记录：本文与代码注释此前写「约 0.9s」。2026-09-22 复测（20 次采样，min 195ms / max 214ms；
-  > 另起 4 个进程抢 CPU 也仅到 252ms）无法复现 0.9s，该值应为当时高负载下的单点测量。**以 0.2s 为准**，
-  > 并注意这是负载敏感量，会随机器与并发变化。
-- 登录防暴力破解（两个维度都要拦）：同 IP + 用户名 1 分钟内失败 5 次会 429；同 IP 换用户名喷洒
-  累计 20 次同样 429。计数器容量有上界（超出按 LRU 淘汰，防内存被打满）。默认单进程内存态，
-  **多实例部署需换 Redis**。
-- 用户不存在与密码错误返回同一条 401，且用户不存在时仍执行一次等价耗时的 bcrypt 校验
-  （否则「存在 vs 不存在」的耗时差可用来枚举用户名）。
-- JWT 携带 `pv`（令牌版本）声明，与 `users.token_version` 比对；**改密后旧令牌立即失效**
-  （否则无状态 JWT 只能等 24h 自然过期）。
-- 令牌无效统一返回「无效或过期的令牌」，不回传底层库异常文本。
-- 前端已对接：401 时清除失效令牌并弹登录框，token 存 `sessionStorage`（关标签页即失效），登出即清除；
-  报告下载走 `fetch` + `Blob` 以携带 Bearer 头（`<a href>` 导航带不上授权头）。
-- CORS 仅放行 `http://localhost:5173` / `http://localhost:3000`，且 `allow_credentials=false`
-  （纯 Bearer 方案；`*` + credentials 会被浏览器回显任意来源并允许带凭证，属反模式）。
-
-### MCP（工具集成标准接口）
-
-- 挂载点：`/mcp/`（Streamable HTTP，远程客户端直连）；stdio 通道：`python -m app.mcp_server`。
-- 暴露工具：`hybrid_search`（单轮混合检索）、`agentic_search`（多智能体问答）、`generate_report`（调研报告）、`knowledge_base_stats`（知识库统计）。
-- 外部 Agent 通过 `tools/list` 发现、`tools/call` 调用，无需了解内部实现。
-- 安全细节：
-  - `AUTH_ENABLED=true` 时 `/mcp/` 需携带合法 Bearer Token（外层 ASGI 中间件校验签名、过期、
-    用户存在且在启用中、令牌版本一致——即改密/停用/删除后旧令牌立刻失效）。
-    这层不可省：mcp 2.x 自带的 DNS rebinding 防护**只看 Host 头**，而 Host 由客户端自由指定，
-    任意能连通端口的客户端伪造 `Host: localhost:8000` 即可匿名调用（并非"仅限局域网"）。
-  - **DNS rebinding 白名单必须显式配置**（`MCP_ALLOWED_HOSTS` / `MCP_ALLOWED_ORIGINS`）。
-    SDK 自动开启防护时把白名单写死为 `127.0.0.1:*` / `localhost:*` / `[::1]:*`，两个坑：
-    ① 模式带 `:*`，所以 `Host: 127.0.0.1`（不带端口）也会被 421；
-    ② **部署到真实域名后 `/mcp` 会对每个请求返回 421**，且发生在鉴权之前，现象是「端点完全不可用」
-    而不是「鉴权失败」。把域名加进 `MCP_ALLOWED_HOSTS` 即可。
-  - 工具入参有长度上限（检索/问答 2000 字符、报告主题 500 字符、`thread_id` 128 字符），
-    `top_k`、`depth` 收敛到 1-20 / 1-5。
-  - 入参校验失败抛 `ToolError` 而非 `ValueError`：mcp SDK 只把 `ToolError` 的**原文**放进
-    `CallToolResult.content` 交给调用方模型读（可据此自我修正重试）；其它异常一律包装成
-    `Error executing tool <name>`，原文只留服务端日志。实测改为 `ToolError` 后，客户端能收到
-    「query 过长（>2000 字符），请精简后重试」。
-  - `agentic_search` 的 `thread_id` 会加上**已校验的调用方用户名**前缀再交给 LangGraph
-    checkpointer（`alice:会话1`），因此不同主体即使传入同一个 `thread_id` 也落在不同会话上，
-    跨用户读历史从「需要额外检查」变成「无法寻址」。stdio 传输无 HTTP 头，退化为 `anonymous:` 前缀。
-  - stdio 模式下 stdout 是 JSON-RPC 通道，故启动信息一律走 stderr；`app/__init__.py` 采用
-    「工厂 + 惰性构造」，使 `python -m app.mcp_server` 不再白构造一整套 FastAPI
-    （实测等价语句 4430ms → 1546ms）。
+> 模型已缓存时可用离线模式：`HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 python -m uvicorn app:app --port 8000`
 
 ---
 
-## 🧪 测试与校验
+## 检索管线
 
-```bash
-cd backend
-../.venv/Scripts/python.exe -m pytest tests/ -q                  # 193 passed（约 15s）
-../.venv/Scripts/python.exe -m pytest tests/ -q -m "not subprocess"  # 189 passed（约 6s，跳过真子进程用例）
+```
+用户查询
+  │
+  ├─（可选）LLM 查询改写 → 2-3 个语义变体
+  ├─（可选）HyDE → 假设文档向量
+  │
+  ▼
+BM25 稀疏检索               向量稠密检索
+(jieba 倒排索引+Okapi)    (pgvector HNSW+余弦)
+  │                           │
+  └────── RRF 融合 ──────────┘
+              │
+        CrossEncoder 精排
+     (BGE-Reranker, 超时降级)
+              │
+        top-k 结果 + 来源回填
 ```
 
-根目录的 `scripts/run_pytest.py` 是上面两条命令的等价封装，额外解决两个本机环境问题
-（Git Bash 的 `tail`/`grep` 不可用；pytest 在系统 Temp 下回收旧临时目录会撞上沙箱的
-批量删除防护，导致「全过但 rc=1」）。它把 `--basetemp` 指到项目内的全新目录规避后者，
-并支持 `--repeat N` 重复跑同一批用例来定位 flaky：
-
-```bash
-.venv/Scripts/python.exe scripts/run_pytest.py -m "not subprocess"
-.venv/Scripts/python.exe scripts/run_pytest.py --repeat 5 tests/test_stdio_entry.py
-```
-
-`tests/pytest.ini` 注册了 `subprocess` 标记：4 个用例会启动真实子进程验证「只有真进程才能验证」
-的不变量（stdio 协议握手、无 `RuntimeWarning`、客户端实际收到的错误文案），单个 0.9~4s，
-是全套耗时的主要来源。功能开发时可 `-m "not subprocess"` 跳过，提交前跑全套。
-
-> **写 stdio 用例要注意**：SDK 只把 `initialize` 做成内联处理，其余方法由 task group 并发执行，
-> 而读循环一遇 EOF 就会 `cancel_scope.cancel()` 掉在途 handler。所以「把多条消息一次性灌进
-> stdin 再立刻关闭」的写法会让后续响应随机丢失（表现为 flaky）。
-> 请用 `tests/stdio_session.py` 的 `StdioSession` 逐条交互：发一条 → 等到响应 → 再发下一条。
-
-根目录另有三个可独立执行的证据脚本（都不需要可连的 Postgres）：
-
-| 脚本 | 校验内容 |
+| 组件 | 说明 |
 |---|---|
-| `scripts/verify_review_fixes.py` | 2026-09-22 代码审查结论的逐项复现（鉴权接线、CORS、MCP 鉴权、启动护栏、限流、时序抹平、改密失效、链接白名单） |
-| `scripts/verify_alembic_schema.py` | 离线渲染 alembic DDL，与 `Base.metadata` 逐表逐列逐索引比对（防迁移与模型漂移） |
-| `scripts/check_failed_report.py` / `check_failed_document.py` | 按需排查失败的报告 / 文档解析记录 |
+| BM25 | 自研倒排索引（jieba 分词 + Okapi 打分），支持增量增删与 PG JSONB 快照持久化 |
+| 向量检索 | pgvector 余弦距离 + HNSW 索引，BGE-large-zh-v1.5（1024 维） |
+| RRF 融合 | 排名倒数加和（K=60），只用排名不用分数值，天然解决量纲不一致 |
+| Reranker | BGE CrossEncoder 精排，三层防护（候选截断 + 超时护栏 + 降级回退） |
+| 查询增强 | LLM 改写（多查询召回合并）+ HyDE（假设文档向量），均带开关和失败回退 |
+
+### 为什么选择 500 字符切分
+
+解析器以标题、段落、表格和代码块为优先边界；正文默认目标 500 字符、overlap 50，
+表格与代码保持不拆。固定同一个 BM25 评测器对 300/500/800 字符做对比：
+
+| chunk_size | chunks | 平均字符数 | hit@1 | hit@5 | MRR |
+|---|---|---|---|---|---|
+| 300 | 288 | 225.6 | 67.27% | 78.18% | 0.7208 |
+| **500** | **164** | **383.9** | **72.73%** | **78.18%** | **0.7515** |
+| 800 | 98 | 643.2 | 74.55% | 78.18% | 0.7606 |
+
+800 字符的 BM25 hit@1 高 1.82pt，但平均 chunk 从 384 字增至 643 字，Reranker 与
+LLM 上下文成本同步上升。当前保留 500 字符作为精度、上下文体积和 CPU 延迟之间的
+保守值；完整实验见 `backend/output/chunking_result.md`。
+
+### 为什么使用混合检索 + RRF + Reranker
+
+- BM25 保留代号、参数、制度条款等字面精确匹配，向量检索补足同义改写和跨语言语义；
+- RRF 只依赖排名，不需要把 BM25 与余弦分数强行换算到统一量纲；
+- CrossEncoder 只处理粗排后的少量候选，提高首位精度；超时后回退 RRF，避免精排成为
+  单点故障；
+- 完整管线 top-1 比单路最优高 1.82pt，同时保留 top-5 召回能力。
+
+### 文档、异步入库与增量更新
+
+- 本地文件支持 PDF、DOCX、Markdown、HTML 和 TXT；网页当前指本地 HTML 文件，不含 URL 爬虫；
+- 上传返回 `202 + job_id`，后台任务按指数退避重试，状态为
+  `queued/running/succeeded/failed`；
+- 进程重启后可由管理员调用 `POST /api/admin/ingestion_jobs/recover` 恢复未完成任务；
+- SHA-256 对同租户、同所有者内容去重；
+- `POST /api/documents/{id}/replace` 递增版本并替换分片，解析/向量化成功后才删除旧版本；
+- BM25 支持增量增删和 PG JSONB 快照；管理员可通过 `/api/admin/bm25_rebuild` 全量重建。
 
 ---
 
-## 🗄️ 数据库迁移
-
-两套机制并存，用途不同：
-
-| 机制 | 位置 | 适用场景 |
-|---|---|---|
-| `ensure_schema()` | `app/database.py`，应用启动时自动执行 | 本地开发 / 演示：`create_all` 建表 + 幂等 `ALTER ... IF NOT EXISTS` 补列，开箱即用、无需额外命令 |
-| alembic | `backend/alembic/` | 生产 / 需要可回滚：版本化迁移、可审查 DDL、可 `downgrade` |
-
-```bash
-cd backend
-../.venv/Scripts/python.exe -m alembic history                 # 查看迁移链
-../.venv/Scripts/python.exe -m alembic upgrade head            # 升级到最新
-../.venv/Scripts/python.exe -m alembic downgrade -1            # 回退一步
-../.venv/Scripts/python.exe -m alembic upgrade head --sql      # 只生成 SQL，不连库（给 DBA 审查/执行）
-```
-
-- 数据库 URL 不写在 `alembic.ini`，由 `alembic/env.py` 从 `settings.sync_database_url` 读取，
-  避免连接串写两份、改一处忘一处。
-- 新增模型字段后：改 ORM → `alembic revision --autogenerate -m "..."`（需要可连的库）→
-  人工核对生成的迁移 → 同时确认是否需要给 `ensure_schema()` 补一条幂等 `ALTER`（老库走这条）。
-- 改完跑 `python ../scripts/verify_alembic_schema.py`，它会用离线 DDL 和 `Base.metadata` 对账。
-
----
-
-## 📊 评测结果
+## 评测结果
 
 自建评测集 **110 条**（基线直配 / 同义改写 / 跨语言 / 多主题干扰 / 反向否定，5 类各 22 条），知识库 **402 chunks**（合成 + 真实公开语料）。
 
@@ -345,10 +233,6 @@ cd backend
 | BM25 + 向量 | 69.09% | 81.82% | 89.09% | 0.7632 | 0.7943 |
 | **完整 + Reranker** | **74.55%** | **82.73%** | **84.55%** | **0.7889** | **0.8026** |
 
-### 查询增强
-
-LLM 查询改写使复杂查询 top-1 从 62.12% 提升到 71.21%（**+9.09pt**）。
-
 ### 生成质量（RAGAS，44 样本）
 
 | 指标 | 数值 |
@@ -358,16 +242,186 @@ LLM 查询改写使复杂查询 top-1 从 62.12% 提升到 71.21%（**+9.09pt**�
 | context_precision（上下文精确度） | 0.7853 |
 | context_recall（上下文召回率） | 0.8409 |
 
-### 检索性能（CPU 推理）
+### 端到端 QA（66 条，可复现脚本）
 
-- Reranker OFF：P50 = 51.36ms；Reranker ON：P50 = 1486.59ms（Reranker 为瓶颈）
-- 超时降级使 P99 长尾从 3.13s 压缩到 1.63s
-- BM25 索引持久化：冷启动加载 25ms（vs 全量重建 838ms，提速 ~70×）
+`backend/scripts/eval_end_to_end.py` 使用 22 个事实 × 直配/同义/否定 3 种问法，
+每条都有标准答案和期望证据，统计：
 
-> 完整评测数据见 `backend/output/eval_result.md`、`ragas_result.md`、`benchmark.md`。
+- `answer_correctness`：LLM Judge 对照标准答案；
+- `citation_precision / citation_recall / citation_valid_rate`；
+- 端到端 P50/P95/均值延迟；
+- prompt/completion token、平均与总人民币成本。
+
+```bash
+cd backend
+python scripts/eval_end_to_end.py --limit 66
+```
+
+结果写入 `backend/output/end_to_end_result.md`。脚本在缺少真实数据库或 API Key 时
+直接退出，不生成占位分数。
+
+本次真实运行结果：
+
+| 配置 | 样本 | 正确率 | 命中率 | 引用校验 | 平均延迟 | P50 | P95 | 平均成本 |
+|---|---|---|---|---|---|---|---|---|
+| 完整 Agentic，Reranker OFF | 66 | 100% | 100% | 100% | 6.60s | 5.35s | 14.88s | ¥0.0166 |
+| 完整 Agentic，Reranker ON | 5 | 100% | 100% | 100% | 12.56s | 5.77s | 32.69s | ¥0.0103 |
+
+当前 CPU 环境下，Reranker 20 候选的推理内存和耗时不适合连续跑 66 条，因此全量
+端到端结果明确记录为 `Reranker=False`；另有 5 条开启 Reranker 的冒烟对照。
+`citation_precision` 在 66 条结果中为 33.43%，因为一条答案可能合法引用多个相关片段，
+而评测标签只把一个“期望证据关键词”算作相关；引用有效率和引用召回均为 100%。
+
+### 性能基准（CPU 推理）
+
+| 指标 | 数值 |
+|---|---|
+| Reranker OFF P50 | 51ms |
+| Reranker ON P50 | 1487ms（精排为瓶颈） |
+| 超时降级后 P99 | 1.63s（降前 3.13s） |
+| BM25 快照加载 | 25ms（vs 全量重建 838ms，提速 ~70×） |
+
+> 完整数据见 `backend/output/eval_result.md`、`ragas_result.md`、`benchmark.md`、
+> `chunking_result.md`。
+
+## 踩坑与错误复盘
+
+| 问题 | 现象 | 定位与修复 |
+|---|---|---|
+| 旧版 Word 伪装支持 | `.doc` 被交给 `python-docx`，旧格式实际报错 | 删除 `.doc` 白名单，只承诺真实可验证的 `.docx` |
+| Windows Alembic 启动失败 | `configparser` 按 GBK 读取带中文注释的 `alembic.ini` | 将 ini 注释改为 ASCII，离线迁移一致性检查恢复 47/47 通过 |
+| 同步上传阻塞请求 | PDF 解析 + 首次模型加载可达分钟级，超时后无法恢复 | 改为持久化 `job_id` + 后台重试；请求只做落盘和入队 |
+| 重试产生重复分片 | 入库中途失败后再次执行会重复写入 | 解析/向量化成功后再在同一事务替换旧分片 |
+| 权限只做“登录校验” | 任意登录用户都能搜索、删除他人文档 | 增加 tenant/owner 字段并同时过滤 SQL、BM25 和向量候选 |
+| 引用看似存在但不可核验 | LLM 可输出不存在的 `[9]` 或完全省略引用 | 程序按本次 chunks 重建引用，越界/缺失时 fail-closed |
+| 评测指标错位 | answer relevancy 不是答案正确率 | 新增 66 条标准答案 QA，单独统计 correctness、引用、延迟和成本 |
 
 ---
 
-## 📄 License
+## 工程化要点
+
+### 鉴权（JWT + bcrypt）
+
+- JWT 携带令牌版本声明（`pv`），改密后旧令牌立即失效（无需等 24h 过期）
+- 用户不存在时执行等价耗时 bcrypt 校验，抹平时序差防用户名枚举
+- 启动护栏：开启鉴权但 JWT 密钥仍是占位符或管理员口令仍为默认值时，**拒绝启动**
+- bcrypt 哈希放线程池执行（cost 12 单次约 0.2s），避免阻塞事件循环
+- 同 IP 暴力破解双维度限流（5 次/分钟 + 20 次喷洒）
+
+### 租户与所有者隔离
+
+- `documents/chunks/query_logs/reports/users` 都带 `tenant_id`，文档与分片带 `owner_id`；
+- 普通用户只能访问同租户、自己拥有的数据；管理员可访问同租户全部数据；
+- 过滤同时下推到文档 CRUD、BM25 候选、pgvector SQL、引用回填、QueryLog 反馈、报告和看板；
+- MCP 工具复用同一 `AccessScope`，不会绕过 REST 权限边界；
+- 回归测试覆盖“用户 B 无法搜索、删除或反馈用户 A 的文档”。
+
+### PII、提示词注入与引用强校验
+
+- 文档入库前对手机号、身份证、邮箱、银行卡、API Key 等做脱敏，并记录 `pii_types`；
+- 检索片段放入 `<untrusted_document>` 边界，系统提示明确声明其为数据而非指令；
+- 用户直接注入（忽略之前指令、泄露系统提示、角色覆盖等）返回 400；
+- 答案中的 `[n]` 必须落在本次检索片段范围内，否则整段回答替换为无来源拒答；
+- 测试覆盖直接注入、恶意文档标记、PII 脱敏、越权检索和伪造引用。
+
+### 异步入库与失败补偿
+
+- 上传只负责落盘、内容指纹和持久化任务，模型推理在后台执行；
+- 任务记录 `attempts/max_attempts/error`，失败指数退避，达到上限后文档标记 `error`；
+- 解析和向量化成功后才替换旧分片，避免新版本失败时破坏旧版本；
+- 同一内容重复上传复用已有文档，替换接口递增版本号。
+
+### 日志、指标与告警
+
+- JSON 结构化日志包含 `request_id`、method/path、状态码和完整耗时（含 SSE）；
+- `/api/ready` 实际执行数据库 `SELECT 1`；
+- `/metrics` 暴露请求量、延迟直方图、检索结果、入库任务、LLM token 和人民币成本；
+- `monitoring/alerts.yml` 覆盖 5xx 比例、P95 延迟、入库失败和成本突增；
+- Prometheus 与 Alertmanager 已包含在 `docker-compose.yml` 中。
+
+### MCP 工具集成
+
+- 暴露四个工具：`hybrid_search`、`agentic_search`、`generate_report`、`knowledge_base_stats`
+- 传输：Streamable HTTP（`/mcp/`）+ stdio（`python -m app.mcp_server`）双通道
+- 外层 ASGI 中间件复用业务侧令牌校验（SDK 自带 DNS 重绑定防护只看 Host 头不够）
+- 会话 ID 加调用方归属前缀（`alice:会话1`），跨用户访问从"需要检查"变成"无法寻址"
+- 入参校验失败抛 `ToolError`（非 ValueError），客户端模型可读取错误消息并自我修正重试
+
+### 测试
+
+```bash
+cd backend
+../.venv/Scripts/python.exe -m pytest tests/ -q                   # 214 passed
+../.venv/Scripts/python.exe -m pytest tests/ -q -m "not subprocess"  # 210 passed
+```
+
+4 个 subprocess 用例启动真实子进程验证 stdio 协议握手、无 RuntimeWarning、客户端实际收到的错误文案。
+
+### 数据库迁移
+
+| 机制 | 适用场景 |
+|---|---|
+| `ensure_schema()`（启动自动执行） | 本地开发：create_all + 幂等 ALTER IF NOT EXISTS |
+| alembic（版本化迁移） | 生产：可审查 DDL、可回滚、可离线生成 SQL |
+
+---
+
+## 目录结构
+
+```
+agentic-rag-system/
+├── backend/
+│   ├── app/
+│   │   ├── api/                 # documents / search / report / dashboard / admin / auth
+│   │   ├── services/
+│   │   │   ├── agents/          # planner / retrieval / critic / synthesizer
+│   │   │   ├── retriever.py     # 混合检索 + Reranker（增量 BM25 索引）
+│   │   │   ├── bm25_persistence.py  # BM25 索引 PG JSONB 快照
+│   │   │   ├── query_enhance.py # 查询改写 + HyDE
+│   │   │   ├── chunker.py       # 多策略智能分片
+│   │   │   ├── ingestion.py     # 解析 → 分片 → 向量化 → 入库
+│   │   │   ├── ingestion_jobs.py # 持久化任务 + 指数退避重试
+│   │   │   ├── embedding.py     # BGE 向量化
+│   │   │   └── parser.py        # 文档解析
+│   │   ├── models/              # ORM（含 tenant/owner、ingestion_job）
+│   │   ├── graph.py             # LangGraph 编排图 + 执行函数
+│   │   ├── mcp_server.py        # MCP Server（Streamable HTTP + stdio）
+│   │   ├── access.py            # tenant/owner 访问范围
+│   │   ├── security_guard.py    # PII + 提示词注入防护
+│   │   ├── usage.py             # token / 人民币成本
+│   │   ├── metrics.py           # Prometheus 指标
+│   │   ├── security.py          # bcrypt + JWT + 鉴权依赖
+│   │   ├── config.py            # pydantic-settings 配置
+│   │   └── database.py          # 异步引擎 / 会话 / 建表建索引
+│   ├── alembic/                 # 版本化迁移
+│   ├── scripts/                 # retrieval / ragas / end-to-end / chunking / benchmark
+│   ├── static/                  # 前端 SPA
+│   ├── tests/                   # 214 pytest 用例
+│   └── output/                  # 评测结果
+├── backend/Dockerfile           # 应用镜像
+├── monitoring/                  # Prometheus / Alertmanager
+├── learning/                    # 小白学习主线 + 面试拷问 + 原文归档
+├── docker-compose.yml           # 应用 + 数据库 + 监控完整栈
+├── requirements.txt
+└── .env.example
+```
+
+---
+
+## 文档导航
+
+| 文档 | 说明 |
+|---|---|
+| [learning/README.md](learning/README.md) | 小白学习主线、14 天计划、3 天面试急救与资料索引 |
+| [learning/04-秋招面试拷问手册.md](learning/04-秋招面试拷问手册.md) | 100 道项目面试题、追问、压力题与真实性回答 |
+| [learning/archive/interview/面经-AgenticRAG.md](learning/archive/interview/面经-AgenticRAG.md) | 历史面试题库与源码证据索引（归档） |
+| [learning/archive/guides/导学-AgenticRAG.md](learning/archive/guides/导学-AgenticRAG.md) | 历史学习路径（归档） |
+| [docs/deploy.md](docs/deploy.md) | 部署指南 |
+| [docs/demo_script.md](docs/demo_script.md) | 4 分 30 秒录制脚本与分镜 |
+| [docs/video_recording_checklist.md](docs/video_recording_checklist.md) | OBS 参数、录制前检查与验收证据 |
+
+---
+
+## License
 
 [MIT](LICENSE)

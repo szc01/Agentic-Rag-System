@@ -22,7 +22,7 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import TYPE_CHECKING, Optional
 
@@ -37,7 +37,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 # 快照 schema 版本号；不兼容时 fallback 到全量重建
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 @dataclass
@@ -49,6 +49,7 @@ class BM25Snapshot:
     doc_freq: dict[str, int]                  # term -> 含该词的 chunk 数
     chunk_ids: list[int]
     total_tokens: int
+    chunk_scopes: dict[int, tuple[str, int | None]] = field(default_factory=dict)
 
 
 async def load_snapshot(db: AsyncSession) -> Optional[BM25Snapshot]:
@@ -119,6 +120,10 @@ async def load_snapshot(db: AsyncSession) -> Optional[BM25Snapshot]:
         }
         chunk_ids: list[int] = [int(cid) for cid in state["chunk_ids"]]
         total_tokens: int = int(state["total_tokens"])
+        chunk_scopes: dict[int, tuple[str, int | None]] = {
+            int(cid): (str(values[0]), int(values[1]) if values[1] is not None else None)
+            for cid, values in state.get("chunk_scopes", {}).items()
+        }
     except (KeyError, ValueError, TypeError, AttributeError) as e:
         logger.exception(f"BM25 快照反序列化字段缺失/类型错：{e!r}")
         return None
@@ -134,6 +139,7 @@ async def load_snapshot(db: AsyncSession) -> Optional[BM25Snapshot]:
         doc_freq=doc_freq,
         chunk_ids=chunk_ids,
         total_tokens=total_tokens,
+        chunk_scopes=chunk_scopes,
     )
 
 
@@ -157,6 +163,7 @@ async def save_snapshot(
     doc_freq = retriever._doc_freq
     chunk_ids = sorted(retriever._chunk_ids)
     total_tokens = retriever._total_tokens
+    chunk_scopes = getattr(retriever, "_chunk_scopes", {})
 
     # JSON 不允许 int keys，统一转 str
     snapshot_state = {
@@ -182,6 +189,11 @@ async def save_snapshot(
         "doc_freq": {t: int(df) for t, df in doc_freq.items()},
         # 所有已索引 chunk_id（用于一致性校验）
         "chunk_ids": [int(cid) for cid in chunk_ids],
+        "chunk_scopes": {
+            str(cid): [tenant_id, owner_id]
+            for cid in chunk_ids
+            for tenant_id, owner_id in [chunk_scopes.get(cid, ("default", None))]
+        },
     }
 
     try:
@@ -218,6 +230,7 @@ def apply_snapshot(retriever: "HybridRetriever", snap: BM25Snapshot) -> None:
     retriever._doc_freq = snap.doc_freq
     retriever._chunk_ids = set(snap.chunk_ids)
     retriever._total_tokens = snap.total_tokens
+    retriever._chunk_scopes = dict(snap.chunk_scopes)
     retriever._idf = {}
     retriever._idf_dirty = True
     retriever._index_built = True

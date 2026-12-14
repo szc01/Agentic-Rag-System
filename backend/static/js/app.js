@@ -174,6 +174,7 @@
       turn.citations = Array.isArray(data) ? data : [];
     } else if (event === 'done') {
       setNodeState('synthesizer', 'done');
+      if (typeof data.answer === 'string' && data.answer) turn.answer = data.answer;
       if (typeof data.confidence_score === 'number') turn.confidence = data.confidence_score;
       if (typeof data.latency_ms === 'number') turn.latency = data.latency_ms;
       turn.queryLogId = data.query_log_id;
@@ -552,7 +553,8 @@
 
   // ── 知识库 ────────────────────────────────────────────
   const DOC_STATUS = {
-    uploaded: ['已上传', 'badge-uploaded'], parsing: ['解析中', 'badge-parsing'],
+    queued: ['排队中', 'badge-uploaded'], uploaded: ['已上传', 'badge-uploaded'],
+    parsing: ['解析中', 'badge-parsing'], embedding: ['向量化中', 'badge-embedded'],
     embedded: ['向量化中', 'badge-embedded'], ready: ['就绪', 'badge-ready'],
     error: ['失败', 'badge-error'],
   };
@@ -592,12 +594,22 @@
     status.textContent = '上传中（共 ' + files.length + ' 个文件）…';
     try {
       const r = await api('/api/documents/upload-batch', { method: 'POST', body: fd });
-      const ok = r.results.filter((x) => x.status === 'ready').length;
-      const fail = r.results.filter((x) => x.status !== 'ready').length;
-      status.textContent = '上传完成：成功 ' + ok + ' 个' + (fail ? '，失败 ' + fail + ' 个' : '');
+      const ok = r.results.filter((x) => ['queued', 'ready'].includes(x.status)).length;
+      const fail = r.results.filter((x) => x.status === 'failed').length;
+      status.textContent = '已提交：' + ok + ' 个' + (fail ? '，失败 ' + fail + ' 个' : '') + '，后台入库中…';
       if (fail) status.classList.add('error');
       e.target.value = '';
       await loadDocs();
+      for (let i = 0; i < 120; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 2000));
+        const latest = await api('/api/documents');
+        const pending = latest.items.filter((d) => ['queued', 'uploaded', 'parsing', 'embedding'].includes(d.status));
+        await loadDocs();
+        if (!pending.length) {
+          status.textContent = '入库完成';
+          break;
+        }
+      }
     } catch (err) {
       status.textContent = '上传失败：' + err.message;
       status.classList.add('error');

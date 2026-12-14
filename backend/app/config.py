@@ -37,6 +37,9 @@ class Settings(BaseSettings):
     llm_model: str = "deepseek-chat"
     llm_temperature: float = 0.1
     llm_max_tokens: int = 4096
+    # 成本估算单价（人民币 / 百万 token）。模型价格变化时用环境变量覆盖。
+    llm_input_price_cny_per_million: float = 2.0
+    llm_output_price_cny_per_million: float = 8.0
 
     # === Judge 模型 ===
     judge_model: str = "gpt-4o-mini"
@@ -49,7 +52,7 @@ class Settings(BaseSettings):
     # SQL 回显：开发期可置 true 打印每条 SQL；生产必须 false（每条查询都进日志既慢又吵）
     db_echo: bool = False
 
-    # === Redis ===
+    # === Redis（预留缓存 / 多实例限流；当前关键路径不依赖）===
     redis_url: str = "redis://localhost:6379/0"
 
     # === Embedding ===
@@ -65,6 +68,7 @@ class Settings(BaseSettings):
     rerank_timeout: float = 1.5            # Reranker predict 的硬超时（秒），超出后降级到 RRF 粗排
     rerank_top_k: int = 30                  # 送入 Reranker 的最大候选数（防止候选过多拖慢精排）
     rerank_fallback_on_timeout: bool = True # 超时是否自动降级（False 则抛错中断检索）
+    rerank_batch_size: int = 8              # CPU 上控制精排峰值内存
 
     # === 查询增强（默认关，不影响既有行为）===
     query_rewrite_enabled: bool = False  # LLM 查询改写（多查询召回合并）
@@ -117,7 +121,15 @@ class Settings(BaseSettings):
     # === 文件上传 ===
     upload_dir: str = "./uploads"
     max_upload_size_mb: int = 50
-    allowed_extensions: str = ".pdf,.docx,.doc,.md,.txt,.html"
+    allowed_extensions: str = ".pdf,.docx,.md,.markdown,.txt,.html,.htm"
+    max_ingestion_attempts: int = 3
+    ingestion_retry_base_seconds: float = 1.0
+
+    # === 日志 / 监控 ===
+    log_level: str = "INFO"
+    log_format: str = "json"  # json / text
+    metrics_enabled: bool = True
+    metrics_token: str = ""
 
     # === 报告 PDF 导出（Chrome headless 渲染，不用 weasyprint）===
     chrome_path: str = r"C:\Users\27809\AppData\Local\Google\Chrome\Application\chrome.exe"

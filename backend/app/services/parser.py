@@ -35,7 +35,6 @@ class DocumentParser:
         self._parsers = {
             ".pdf": self._parse_pdf,
             ".docx": self._parse_docx,
-            ".doc": self._parse_docx,  # .doc 也尝试用 docx 库处理
             ".md": self._parse_markdown,
             ".markdown": self._parse_markdown,
             ".html": self._parse_html,

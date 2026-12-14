@@ -59,8 +59,10 @@ class GraphState(TypedDict):
     answer: str                           # 最终答案
     citations: list[Citation]             # 引用来源列表
     confidence_score: float               # 答案置信度 (0-1)
+    citation_valid: bool                  # 引用是否通过程序化强校验
 
     # === 控制字段 ===
     iterations: int                       # 迭代计数（防死循环，上限 3-5）
     max_iterations: int                   # 迭代上限（报告 depth 控制，问答默认 3）
     report_mode: bool                     # True 时 Synthesizer 走报告模式
+    access_scope: Optional[dict]           # 本次请求的租户/所有者边界

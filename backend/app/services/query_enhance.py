@@ -19,6 +19,7 @@ from langchain_core.messages import SystemMessage, HumanMessage
 from langchain_openai import ChatOpenAI
 
 from app.config import settings
+from app.usage import record_llm_usage
 
 logger = logging.getLogger(__name__)
 
@@ -84,6 +85,7 @@ class QueryEnhancer:
                 SystemMessage(content=REWRITE_SYSTEM_PROMPT),
                 HumanMessage(content=REWRITE_USER_TEMPLATE.format(query=query)),
             ])
+            record_llm_usage(resp, settings.llm_model)
             variants = _extract_json_array(resp.content or "")
             if variants:
                 # 去重并保留原始 query 之外的变体，最多 3 个
@@ -107,6 +109,7 @@ class QueryEnhancer:
                 SystemMessage(content=HYDE_SYSTEM_PROMPT),
                 HumanMessage(content=HYDE_USER_TEMPLATE.format(query=query)),
             ])
+            record_llm_usage(resp, settings.llm_model)
             return (resp.content or "").strip()
         except Exception as e:
             logger.warning(f"HyDE 生成失败: {e}")

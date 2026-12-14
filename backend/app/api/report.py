@@ -14,8 +14,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from pydantic import BaseModel, Field
 
 from app.config import settings
+from app.access import AccessScope, coerce_scope, get_access_scope
 from app.database import get_db, AsyncSessionLocal
 from app.models.report import Report
+from app.usage import track_usage
 
 logger = logging.getLogger(__name__)
 
@@ -146,7 +148,7 @@ class ReportGenerateRequest(BaseModel):
     format: str = Field(default="markdown", pattern="^(markdown|pdf)$")
 
 
-async def _generate_report_task(report_id: int) -> None:
+async def _generate_report_task(report_id: int, scope_data: dict | None = None) -> None:
     """后台任务：跑 Agentic 报告编排，回写 Report 记录。
 
     使用独立的数据库会话（请求会话在响应后已关闭），
@@ -161,7 +163,14 @@ async def _generate_report_task(report_id: int) -> None:
             return
 
         try:
-            result = await run_agentic_report(report.topic, report.depth, db)
+            with track_usage() as usage:
+                result = await run_agentic_report(
+                    report.topic,
+                    report.depth,
+                    db,
+                    access_scope=AccessScope.from_dict(scope_data),
+                )
+            usage_data = usage.to_dict()
 
             report.content = result["answer"]
             report.citations = result["citations"]
@@ -170,6 +179,7 @@ async def _generate_report_task(report_id: int) -> None:
                 "chunks_used": result["trace"]["chunks_retrieved"],
                 "iterations": result["trace"]["iterations"],
                 "confidence": result["confidence_score"],
+                "usage": usage_data,
             }
             report.status = "ready"
             report.completed_at = datetime.utcnow()
@@ -177,6 +187,20 @@ async def _generate_report_task(report_id: int) -> None:
             logger.info(f"报告 {report_id} 生成完成: "
                         f"chunks={report.stats['chunks_used']}, "
                         f"citations={len(report.citations)}")
+            try:
+                from app.metrics import LLM_COST_CNY, LLM_TOKENS
+
+                LLM_TOKENS.labels("prompt", "report").inc(
+                    int(usage_data["prompt_tokens"])
+                )
+                LLM_TOKENS.labels("completion", "report").inc(
+                    int(usage_data["completion_tokens"])
+                )
+                LLM_COST_CNY.labels("report").inc(
+                    float(usage_data["estimated_cost_cny"])
+                )
+            except Exception:
+                pass
         except Exception as e:
             logger.exception(f"报告 {report_id} 生成失败")
             report.status = "failed"
@@ -190,6 +214,7 @@ async def generate_report(
     request: ReportGenerateRequest,
     background_tasks: BackgroundTasks,
     db: AsyncSession = Depends(get_db),
+    scope: AccessScope = Depends(get_access_scope),
 ):
     """
     给定主题，自动执行多步 Agentic 检索并生成带引用的结构化调研报告。
@@ -200,12 +225,18 @@ async def generate_report(
     3. Synthesizer 报告模式按「背景/现状/技术方案/案例/趋势」输出 Markdown
     4. 前端轮询 GET /reports 直到 status=ready
     """
-    report = Report(topic=request.topic, depth=request.depth, status="generating")
+    report = Report(
+        topic=request.topic,
+        depth=request.depth,
+        status="generating",
+        tenant_id=scope.tenant_id,
+        owner_id=scope.owner_id,
+    )
     db.add(report)
     await db.commit()
     await db.refresh(report)
 
-    background_tasks.add_task(_generate_report_task, report.id)
+    background_tasks.add_task(_generate_report_task, report.id, scope.to_dict())
 
     return {
         "report_id": report.id,
@@ -221,9 +252,10 @@ async def list_reports(
     page_size: int = Query(default=20, ge=1, le=100),
     status: str | None = Query(default=None, description="按状态筛选"),
     db: AsyncSession = Depends(get_db),
+    scope: AccessScope = Depends(get_access_scope),
 ):
     """分页获取历史报告列表（含置信度摘要）"""
-    query = select(Report)
+    query = select(Report).where(*scope.conditions(Report))
     if status:
         query = query.where(Report.status == status)
 
@@ -259,9 +291,15 @@ async def download_report(
     report_id: int,
     fmt: str = Query(default="markdown", pattern="^(markdown|pdf)$"),
     db: AsyncSession = Depends(get_db),
+    scope: AccessScope = Depends(get_access_scope),
 ):
     """下载报告（markdown 直接返回全文；pdf 用 Chrome headless 渲染导出）"""
-    report = await db.get(Report, report_id)
+    scope = coerce_scope(scope)
+    report = (
+        await db.execute(
+            select(Report).where(Report.id == report_id, *scope.conditions(Report))
+        )
+    ).scalar_one_or_none()
     if report is None:
         raise HTTPException(status_code=404, detail=f"报告 {report_id} 不存在")
 

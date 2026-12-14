@@ -8,6 +8,7 @@ from typing import Optional
 from app.services.embedding import embedding_service
 from app.services.retriever import HybridRetriever, RetrievalResult, retriever
 from app.services.agents.types import GraphState, SubQuery
+from app.access import AccessScope
 
 logger = logging.getLogger(__name__)
 
@@ -63,11 +64,13 @@ class RetrievalAgent:
         # 2. 混合检索
         results: list[RetrievalResult] = []
         if self.retriever:
+            access_scope = AccessScope.from_dict(state.get("access_scope"))
             results = await self.retriever.hybrid_search(
                 query=sub_query.query,
                 query_embedding=query_embedding,
                 db=db,
                 top_k=5,
+                access_scope=access_scope,
             )
 
         # 3. 转为 dict 追加到 state

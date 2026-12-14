@@ -1,0 +1,11 @@
+.git
+.venv
+__pycache__
+*.pyc
+.pytest_cache
+uploads
+models
+report
+backend/output
+*.pdf
+*.mp4

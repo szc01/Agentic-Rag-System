@@ -38,6 +38,8 @@ class SearchResponse(BaseModel):
     answer: str
     confidence_score: float = Field(ge=0.0, le=1.0)
     citations: list[CitationItem] = []
+    citation_valid: bool = False
+    usage: dict = {}
     retrieval_details: dict = {}  # 检索过程详情（用于调试）
     latency_ms: int = 0
     query_log_id: Optional[int] = None  # 本次查询日志 ID（用于提交用户反馈）

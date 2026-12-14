@@ -129,6 +129,14 @@ def parse_ddl_tables(ddl: str) -> tuple[dict[str, dict[str, str]], dict[str, boo
                 cols[parts[0].strip('"')] = ddl_type_to_pg(parts[1])
         tables[name] = cols
 
+    # Incremental Alembic revisions use ALTER TABLE ADD COLUMN.  Offline DDL
+    # contains both CREATE and ALTER, so merge the latter before comparing.
+    for table_name, column_name, decl in re.findall(
+        r"ALTER TABLE (\w+) ADD COLUMN (?:IF NOT EXISTS )?(\w+) ([^;]+);",
+        ddl,
+    ):
+        tables.setdefault(table_name, {})[column_name] = ddl_type_to_pg(decl)
+
     indexes: dict[str, bool] = {}
     for m in re.finditer(r"CREATE (UNIQUE )?INDEX (?:IF NOT EXISTS )?(\w+)", ddl):
         indexes[m.group(2)] = bool(m.group(1))

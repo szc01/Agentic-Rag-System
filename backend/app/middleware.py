@@ -11,6 +11,7 @@
 """
 import logging
 import time
+import uuid
 
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
@@ -31,20 +32,45 @@ class RequestTimingMiddleware:
         start = time.perf_counter()
         status_code = 0
         logged = False
+        request_id = str(uuid.uuid4())
+        scope.setdefault("state", {})["request_id"] = request_id
+        method = scope["method"]
+        path = scope["path"]
 
         def log() -> None:
+            elapsed_ms = (time.perf_counter() - start) * 1000
+            route = scope.get("route")
+            route_path = getattr(route, "path", None) or path
             logger.info(
-                "%s %s -> %s  (%.1f ms)",
-                scope["method"],
-                scope["path"],
+                "%s %s -> %s  (%.1f ms) request_id=%s",
+                method,
+                path,
                 status_code or 500,
-                (time.perf_counter() - start) * 1000,
+                elapsed_ms,
+                request_id,
+                extra={
+                    "request_id": request_id,
+                    "method": method,
+                    "path": path,
+                    "status_code": status_code or 500,
+                    "latency_ms": round(elapsed_ms, 1),
+                },
             )
+            try:
+                from app.metrics import HTTP_LATENCY, HTTP_REQUESTS
+
+                HTTP_REQUESTS.labels(method, route_path, str(status_code or 500)).inc()
+                HTTP_LATENCY.labels(method, route_path).observe(elapsed_ms / 1000)
+            except Exception:
+                logger.debug("prometheus metric update failed", exc_info=True)
 
         async def send_wrapper(message: Message) -> None:
             nonlocal status_code, logged
             if message["type"] == "http.response.start":
                 status_code = message["status"]
+                headers = list(message.get("headers", []))
+                headers.append((b"x-request-id", request_id.encode("ascii")))
+                message["headers"] = headers
             elif message["type"] == "http.response.body" and not message.get("more_body", False):
                 # 最后一帧：响应体发送完毕（流式响应在此刻才计时）
                 logged = True
