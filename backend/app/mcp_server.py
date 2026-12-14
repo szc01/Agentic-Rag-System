@@ -31,13 +31,13 @@ from app.config import settings
 from app.database import AsyncSessionLocal
 from app.security import user_from_token
 from app.access import AccessScope
+from app.thread_ids import MAX_THREAD_ID_CHARS, validate_thread_id
 
 logger = logging.getLogger(__name__)
 
 # 工具入参长度上限（与 REST 层对齐，防止单次调用注入超长文本拖垮 LLM / 检索）
 _MAX_QUERY_CHARS = 2000
 _MAX_TOPIC_CHARS = 500
-_MAX_THREAD_ID_CHARS = 128
 
 # 为什么入参校验抛 ToolError 而不是 ValueError（实测结论，别改回去）：
 #   mcp SDK 把工具异常分成两类——
@@ -66,12 +66,8 @@ mcp = MCPServer(
 )
 
 
-# 匿名主体标识：auth_enabled=False（本地演示）、stdio 传输（无 HTTP 头）、
-# 或拿不到可校验令牌时使用。会话命名空间退化为单用户，与改造前行为一致。
-_ANONYMOUS_PRINCIPAL = "anonymous"
-
-# thread_id 命名空间分隔符（写进 LangGraph checkpointer 的 thread key）
-_PRINCIPAL_SEP = ":"
+# 会话命名空间（租户 + 用户 + 原始 thread_id）统一在 app/thread_ids.py 与 graph 层，
+# 本模块只负责：校验入参格式 → 解析 access_scope → 透传原始 thread_id。
 
 
 async def _caller_user(ctx: "Context | None", db):
@@ -115,14 +111,10 @@ async def _caller_scope(ctx: "Context | None", db) -> AccessScope:
     return AccessScope(
         tenant_id=user.tenant_id or "default",
         owner_id=user.id,
-        is_admin=user.role == "admin",
+        # 平台超管与租户管理员都读本租户全量数据；超管身份不在这里绕过租户隔离
+        is_admin=user.role in ("admin", "superadmin"),
         demo_mode=False,
     )
-
-
-async def _caller_principal(ctx: "Context | None", db) -> str:
-    user = await _caller_user(ctx, db)
-    return user.username if user is not None else _ANONYMOUS_PRINCIPAL
 
 
 # ── 工具 1：单轮混合检索 ──────────────────────────────────
@@ -188,32 +180,29 @@ async def agentic_search(
 ) -> str:
     """Agentic 问答工具：question 为自然语言问题，thread_id 可选（传入可跨轮恢复会话）。
 
-    thread_id 会被加上调用方归属前缀再交给 LangGraph checkpointer（详见函数内注释）。
+    thread_id 只做格式校验后**原样**传给 graph；「租户 + 用户」命名空间由
+    app/thread_ids.py 在 checkpointer 写入处统一拼接（REST 走的是同一套规则）。
     ctx 由 MCP SDK 自动注入，**不会**出现在工具的输入参数表里（客户端看不到它）。
     """
     from app.graph import run_agentic_query
 
     if len(question) > _MAX_QUERY_CHARS:
         raise ToolError(f"question 过长（>{_MAX_QUERY_CHARS} 字符），请精简后重试")
-    if thread_id is not None and len(thread_id) > _MAX_THREAD_ID_CHARS:
-        raise ToolError(f"thread_id 过长（>{_MAX_THREAD_ID_CHARS} 字符）")
+    if thread_id is not None and len(thread_id) > MAX_THREAD_ID_CHARS:
+        raise ToolError(f"thread_id 过长（>{MAX_THREAD_ID_CHARS} 字符）")
+    if thread_id is not None:
+        try:
+            validate_thread_id(thread_id)
+        except ValueError as exc:
+            # 必须是 ToolError：ValueError 会被 SDK 当成 crash，提示传不到模型手里
+            raise ToolError(str(exc)) from exc
 
     async with AsyncSessionLocal() as db:
         scope = await _caller_scope(ctx, db)
-        # 会话归属隔离：thread_id 原本是客户端随意指定的字符串，直接当作
-        # checkpointer 的 thread key 时，任何已认证调用方只要猜到/复用别人的
-        # thread_id，就能读到对方的对话历史（LangGraph 会用同一 key 恢复 state）。
-        # 这里统一加「已校验的调用方用户名」前缀，使不同主体的会话物理上落在
-        # 不同 thread key 上，跨用户访问不再是「需要额外检查」而是「无法寻址」。
-        effective_thread_id = thread_id
-        if thread_id is not None:
-            principal = await _caller_principal(ctx, db)
-            effective_thread_id = f"{principal}{_PRINCIPAL_SEP}{thread_id}"
-
         result = await run_agentic_query(
             question,
             db,
-            thread_id=effective_thread_id,
+            thread_id=thread_id,
             access_scope=scope,
         )
 

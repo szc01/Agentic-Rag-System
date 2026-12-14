@@ -13,6 +13,7 @@ from app.services.agents.planner import planner_agent
 from app.services.agents.retrieval import retrieval_agent
 from app.services.agents.critic import critic_agent
 from app.services.agents.synthesizer import synthesizer_agent
+from app.thread_ids import scoped_thread_id
 
 logger = logging.getLogger(__name__)
 
@@ -265,6 +266,10 @@ async def _invoke_graph(
     thread_id 非空时启用会话持久化：未显式传 history 则从 checkpointer 恢复上一轮
     会话历史，并在本轮结束后把「用户提问 + 助手回答」写回，供下一轮跨请求恢复。
     db 会话仍走 configurable 注入（不把活动连接写进 checkpoint）。
+
+    **会话归属**：真正写进 checkpointer 的 key 不是客户端给的原始 thread_id，而是
+    `scoped_thread_id(...)` 拼出的「租户 + 用户 + 原始 id」。这样 REST 与 MCP 用同一套
+    命名空间，且任意主体复用别人的 thread_id 也无法寻址到对方历史。
     """
     import time
     start_time = time.time()
@@ -273,15 +278,15 @@ async def _invoke_graph(
 
     # 如果调用方没传会话 ID，自动生成一个；LangGraph 1.x 在 compile(checkpointer=...)
     # 后要求 config["configurable"]["thread_id"] 必须存在，否则会报 KeyError。
-    if thread_id is None:
-        thread_id = str(uuid.uuid4())
+    raw_thread_id = thread_id or str(uuid.uuid4())
+    effective_thread_id = scoped_thread_id(raw_thread_id, access_scope)
 
     # 跨请求恢复会话历史（指代消解）
     if history is None:
-        history = await _load_session_history(thread_id)
+        history = await _load_session_history(effective_thread_id)
     history = history or []
 
-    config = {"configurable": {"db": db, "thread_id": thread_id}}
+    config = {"configurable": {"db": db, "thread_id": effective_thread_id}}
 
     final_state = await graph.ainvoke(
         {
@@ -295,10 +300,9 @@ async def _invoke_graph(
     )
 
     # 把本轮问答写回 checkpointer
-    if thread_id:
-        await _save_session_turn(
-            thread_id, history, question, final_state.get("answer", "")
-        )
+    await _save_session_turn(
+        effective_thread_id, history, question, final_state.get("answer", "")
+    )
 
     latency_ms = int((time.time() - start_time) * 1000)
     return final_state, latency_ms
@@ -430,9 +434,14 @@ async def run_agentic_query_stream(
     import time
     start_time = time.time()
 
+    # 与 _invoke_graph 共用同一套会话命名空间（租户 + 用户 + 原始 id）
+    effective_thread_id = (
+        scoped_thread_id(thread_id, access_scope) if thread_id else None
+    )
+
     # 跨请求恢复会话历史（与 _invoke_graph 保持一致）
-    if history is None and thread_id:
-        history = await _load_session_history(thread_id)
+    if history is None and effective_thread_id:
+        history = await _load_session_history(effective_thread_id)
     history = history or []
 
     # ── Planner ──────────────────────────────
@@ -546,9 +555,9 @@ async def run_agentic_query_stream(
     latency_ms = int((time.time() - start_time) * 1000)
 
     # 把本轮问答写回 checkpointer
-    if thread_id:
+    if effective_thread_id:
         await _save_session_turn(
-            thread_id, history, question, synth_result.get("answer", "")
+            effective_thread_id, history, question, synth_result.get("answer", "")
         )
 
     yield {

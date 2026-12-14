@@ -7,7 +7,7 @@ import os
 import sys
 from pathlib import Path
 from pydantic_settings import BaseSettings, SettingsConfigDict
-from typing import Optional
+from typing import Literal, Optional
 from functools import lru_cache
 
 
@@ -83,6 +83,11 @@ class Settings(BaseSettings):
     auth_enabled: bool = False  # True 后只有 /api/health、/api/auth/login 免鉴权，其余（含 /mcp/）都要 Token
     admin_username: str = "admin"
     admin_password: str = "admin123"  # 开发默认值，生产环境必须通过环境变量覆盖
+    # 默认管理员的角色（仅影响种子账号与 ADMIN_ROLE 显式配置，不会自动降级既有账号）：
+    #   superadmin —— 平台级：可调 bm25_status / bm25_rebuild，可跨租户恢复入库任务
+    #   admin      —— 租户级：只能操作自己租户的数据；运维接口一律 403
+    # 普通用户角色仍是 analyst。
+    admin_role: Literal["admin", "superadmin"] = "superadmin"
 
     # bcrypt 代价因子：12 ≈ 单次 0.2s（本机 2026-09-22 实测，20 次采样 min 195ms /
     # max 214ms；4 个进程抢 CPU 时约 252ms），仅登录/改密/种子时执行。

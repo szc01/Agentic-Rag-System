@@ -10,6 +10,8 @@ from typing import Optional
 
 import jieba
 
+from app.config import settings
+
 logger = logging.getLogger(__name__)
 
 # jieba 首次分词会打印 "Building prefix dict..." 等 DEBUG 日志，压到 WARNING 减少噪声
@@ -375,7 +377,17 @@ class HybridRetriever:
 
         Returns:
             排序后的 RetrievalResult 列表（已回填 content/document_title/metadata）
+
+        Raises:
+            ValueError: 鉴权开启但没有显式传 access_scope。
+                `AccessScope` 的默认值（tenant=default / is_admin=True）是为了本地
+                演示零配置，但在鉴权开启的部署里，漏传 scope 等于「静默返回全库」。
+                这里 fail-fast，杜绝这类隐性越权路径（调用方若确实想读全量，应显式
+                构造一个 demo scope，而不是省略参数）。
         """
+        if access_scope is None and settings.auth_enabled:
+            raise ValueError("鉴权开启时检索必须显式提供 access_scope")
+
         k = top_k or self.top_k
 
         # 查询增强（rewrite / hyde）：在进入单次检索前按开关分派

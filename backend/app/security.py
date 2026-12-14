@@ -35,6 +35,10 @@ bearer_scheme = HTTPBearer(auto_error=False)
 # bcrypt 5.x 对 >72 字节口令直接抛 ValueError；哈希/校验统一截断到 72 字节
 _BCRYPT_MAX_BYTES = 72
 
+# 角色常量：superadmin 是平台级（跨租户运维），admin 是租户级
+SUPERADMIN_ROLE = "superadmin"
+ADMIN_ROLES = ("admin", SUPERADMIN_ROLE)
+
 # 「用户不存在」时用来跑一次等价耗时校验的占位口令（永远匹配不上任何真实口令）
 _DUMMY_PASSWORD = "timing-equalization-placeholder"
 
@@ -166,14 +170,32 @@ async def get_current_user(
 
 
 async def require_admin(user: Optional[User] = Depends(get_current_user)) -> Optional[User]:
-    """依赖注入：仅管理员可访问（在 get_current_user 之上追加角色校验）。
+    """依赖注入：管理员可访问（租户管理员 admin 与平台超管 superadmin 都算）。
 
     注意：auth_enabled=False 时 get_current_user 返回 None，本依赖直接放行——
     这是开发模式的约定。若把本依赖挂到线上路由，必须先开启鉴权，否则
     "auth 关闭 = 全员管理员"，与最小权限原则相悖。
     """
-    if user is not None and user.role != "admin":
+    if user is not None and user.role not in ADMIN_ROLES:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="需要管理员权限")
+    return user
+
+
+async def require_superadmin(
+    user: Optional[User] = Depends(get_current_user),
+) -> Optional[User]:
+    """依赖注入：仅**平台级**超管可访问（运维接口：BM25 索引重建等）。
+
+    与 `require_admin` 的区别不是"更严格一点"，而是租户边界：
+    租户管理员（admin）只能管自己租户的数据，而 bm25_* 操作的是进程内全局索引 /
+    全库快照，一旦放开就等于让 A 租户重建时把 B 租户的索引一起换掉。
+    """
+    if user is None:  # auth_enabled=False：本地演示直接放行
+        return None
+    if user.role != SUPERADMIN_ROLE:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN, detail="需要平台超级管理员权限"
+        )
     return user
 
 
@@ -214,21 +236,35 @@ async def ensure_admin_user(db: AsyncSession) -> None:
 
     在应用 lifespan 中、auth_enabled=True 时调用；auth_enabled=False 时不建表不种子，
     保持开发演示行为不变。
+
+    已存在的管理员只做**单向升级**：ADMIN_ROLE=superadmin 且当前是 analyst/admin 时
+    升为 superadmin（老库升级上来的账号不会因缺少新角色而永远进不了运维接口）。
+    反向不成立——把 ADMIN_ROLE 配成 admin 不会把既有超管降级，否则改一个环境变量
+    就能把平台锁死在没有超管的门外。
     """
     username = settings.admin_username
     exists = (
         await db.execute(select(User).where(User.username == username))
     ).scalar_one_or_none()
     if exists is not None:
+        if settings.admin_role == SUPERADMIN_ROLE and exists.role in ("analyst", "admin"):
+            previous = exists.role
+            exists.role = SUPERADMIN_ROLE
+            await db.commit()
+            logger.warning(
+                "已将管理员 '%s' 的角色由 %s 升级为 %s（ADMIN_ROLE=%s）",
+                username, previous, SUPERADMIN_ROLE, settings.admin_role,
+            )
         return
     user = User(
         username=username,
         # 单次哈希约 0.2s（cost 12，本机实测），放线程池避免阻塞事件循环
         password_hash=await asyncio.to_thread(hash_password, settings.admin_password),
-        role="admin",
+        role=settings.admin_role,
     )
     db.add(user)
     await db.commit()
     logger.warning(
-        "已创建默认管理员 '%s'（密码来自 ADMIN_PASSWORD 配置，生产环境请务必修改）", username
+        "已创建默认管理员 '%s'（角色 %s，密码来自 ADMIN_PASSWORD 配置，生产环境请务必修改）",
+        username, settings.admin_role,
     )

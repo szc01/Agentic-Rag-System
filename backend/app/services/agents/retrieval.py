@@ -5,6 +5,7 @@ import asyncio
 import logging
 from typing import Optional
 
+from app.config import settings
 from app.services.embedding import embedding_service
 from app.services.retriever import HybridRetriever, RetrievalResult, retriever
 from app.services.agents.types import GraphState, SubQuery
@@ -53,6 +54,13 @@ class RetrievalAgent:
             logger.warning(f"Retrieval: 子查询索引 {idx} 超出范围（共 {len(plan)} 个）")
             return {}
 
+        # 鉴权开启时必须带 scope：graph 会把 API/MCP 解析好的 scope 放进 state，
+        # 这里为空说明编排入口漏传（或有人手工拼 state）。在向量化之前就拦住，
+        # 既不白烧一次 embedding，也不会让 retriever 拿到 None 去查全库。
+        raw_scope = state.get("access_scope")
+        if raw_scope is None and settings.auth_enabled:
+            raise RuntimeError("检索缺少 access_scope（鉴权开启时不允许全库检索）")
+
         sub_query = plan[idx]
         logger.info(f"Retrieval [{idx+1}/{len(plan)}]: {sub_query.query}")
 
@@ -64,7 +72,7 @@ class RetrievalAgent:
         # 2. 混合检索
         results: list[RetrievalResult] = []
         if self.retriever:
-            access_scope = AccessScope.from_dict(state.get("access_scope"))
+            access_scope = AccessScope.from_dict(raw_scope)
             results = await self.retriever.hybrid_search(
                 query=sub_query.query,
                 query_embedding=query_embedding,

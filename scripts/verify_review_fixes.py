@@ -504,36 +504,24 @@ check(
 )
 settings.mcp_allowed_hosts = _orig_hosts
 
-# 3) thread_id 归属：能解析出调用方用户名；无头退化为匿名
-async def _principal_with_token():
-    class _Ctx:
-        headers = {"authorization": "Bearer whatever"}
-
-    _orig = mcp_mod.user_from_token
-
-    async def _fake(token, db):
-        return ADMIN
-
-    mcp_mod.user_from_token = _fake
-    try:
-        return await mcp_mod._caller_principal(_Ctx(), None)
-    finally:
-        mcp_mod.user_from_token = _orig
-
-
-class _NoAuthCtx:
-    headers = {}
-
+# 3) 会话命名空间：匿名 → anonymous:<id>；已认证 → <tenant>:u<id>:<id>
+#    （F01 后前缀统一在 app/thread_ids.py + graph 层，MCP 不再自己拼）
+from app.access import AccessScope  # noqa: E402
+from app.thread_ids import scoped_thread_id  # noqa: E402
 
 check(
-    "thread_id 归属前缀解析出已校验用户名",
-    asyncio.run(_principal_with_token()) == "alice",
-    f"-> {asyncio.run(_principal_with_token())}",
+    "匿名（演示 / stdio）会话 key 为 anonymous:<thread_id>",
+    scoped_thread_id("t", None) == "anonymous:t",
+    f"-> {scoped_thread_id('t', None)}",
+)
+
+_scoped = scoped_thread_id(
+    "t", AccessScope("tenant-a", owner_id=7, is_admin=False, demo_mode=False)
 )
 check(
-    "无 Authorization 头退化为 anonymous（不放行到别人会话）",
-    asyncio.run(mcp_mod._caller_principal(_NoAuthCtx(), None)) == "anonymous",
-    "-> " + str(asyncio.run(mcp_mod._caller_principal(_NoAuthCtx(), None))),
+    "已认证会话 key 含租户 + 用户（跨用户复用同一 thread_id 不可寻址）",
+    _scoped == "tenant-a:u7:t",
+    f"-> {_scoped}",
 )
 
 # 4) bm25 快照列类型：ORM / 裸 DDL / docstring 三者必须同为 JSONB

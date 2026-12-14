@@ -1,16 +1,27 @@
-"""运维 / 调试 API：BM25 索引状态查询与重建。
+"""运维 / 调试 API：BM25 索引状态查询与重建、入库任务恢复。
 
 设计动机：
   答辩演示 / 答辩老师提问「重启后 BM25 是怎么处理的」时，直接展示这个接口的返回。
   字段：当前 chunks 数、词汇表大小、内存 footprint、快照版本与落盘时间。
+
+租户边界（F02）：
+  `bm25_*` 操作的是**进程内全局索引 + 全库快照**，任何租户管理员调用都会换掉
+  其他租户的索引视图，因此只对平台超管（superadmin）开放；
+  `ingestion_jobs/recover` 是租户内运维，租户管理员可用，但 SQL 必须 join
+  documents 后按本租户过滤——IngestionJob 自己没有 tenant 列，漏掉这一步
+  就等于让 A 租户重启恢复时把 B 租户的任务一起重跑。
 """
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.access import DEFAULT_TENANT_ID
 from app.database import get_db
+from app.models.document import Document
+from app.models.user import User
+from app.security import get_current_user, require_superadmin, SUPERADMIN_ROLE
 from app.services.retriever import retriever
 from app.services.bm25_persistence import load_snapshot, save_snapshot, SCHEMA_VERSION
 from app.models.ingestion_job import IngestionJob
@@ -22,17 +33,44 @@ router = APIRouter()
 @router.post("/ingestion_jobs/recover")
 async def recover_ingestion_jobs(
     background_tasks: BackgroundTasks,
+    tenant_id: str | None = Query(
+        default=None,
+        max_length=64,
+        description="仅平台超管可用：把恢复范围限定到指定租户（缺省=其可管理范围）",
+    ),
     db: AsyncSession = Depends(get_db),
+    user: User | None = Depends(get_current_user),
 ):
-    """Re-enqueue queued/running jobs after a process restart."""
-    rows = (
-        await db.execute(
-            select(IngestionJob).where(
-                IngestionJob.status.in_(("queued", "running")),
-                IngestionJob.attempts < IngestionJob.max_attempts,
-            )
+    """Re-enqueue queued/running jobs after a process restart.
+
+    角色边界：
+      · auth 关闭（user=None）：全量恢复，保持本地演示行为；
+      · superadmin：可全量，也可用 tenant_id 收窄到某个租户；
+      · 租户管理员（admin）：强制限制在 `user.tenant_id`，指定其他租户直接 403。
+    路由级已挂 require_admin，analyst 到不了这里。
+    """
+    stmt = (
+        select(IngestionJob)
+        .join(Document, Document.id == IngestionJob.document_id)
+        .where(
+            IngestionJob.status.in_(("queued", "running")),
+            IngestionJob.attempts < IngestionJob.max_attempts,
         )
-    ).scalars().all()
+    )
+
+    if user is not None:
+        if user.role == SUPERADMIN_ROLE:
+            if tenant_id:
+                stmt = stmt.where(Document.tenant_id == tenant_id)
+        else:
+            own_tenant = user.tenant_id or DEFAULT_TENANT_ID
+            if tenant_id and tenant_id != own_tenant:
+                raise HTTPException(
+                    status_code=403, detail="无权恢复其他租户的入库任务"
+                )
+            stmt = stmt.where(Document.tenant_id == own_tenant)
+
+    rows = (await db.execute(stmt)).scalars().all()
     for job in rows:
         job.status = "queued"
         background_tasks.add_task(run_ingestion_job, job.id)
@@ -40,7 +78,7 @@ async def recover_ingestion_jobs(
     return {"recovered": len(rows), "job_ids": [job.id for job in rows]}
 
 
-@router.get("/bm25_status")
+@router.get("/bm25_status", dependencies=[Depends(require_superadmin)])
 async def bm25_status(db: AsyncSession = Depends(get_db)):
     """当前 BM25 倒排索引在内存 / PG 快照中的状态摘要。
 
@@ -128,7 +166,7 @@ async def bm25_status(db: AsyncSession = Depends(get_db)):
     }
 
 
-@router.post("/bm25_rebuild")
+@router.post("/bm25_rebuild", dependencies=[Depends(require_superadmin)])
 async def bm25_rebuild(db: AsyncSession = Depends(get_db)):
     """强制丢弃 PG 快照，从 chunks 表全量重建 BM25 索引并立刻落盘。
 

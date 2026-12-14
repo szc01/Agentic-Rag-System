@@ -316,6 +316,29 @@ python scripts/eval_end_to_end.py --limit 66
 - MCP 工具复用同一 `AccessScope`，不会绕过 REST 权限边界；
 - 回归测试覆盖“用户 B 无法搜索、删除或反馈用户 A 的文档”。
 
+#### 角色矩阵
+
+| 角色 | 检索数据范围 | `/api/admin/*` 普通接口 | `bm25_status` / `bm25_rebuild` | `ingestion_jobs/recover` |
+|---|---|---|---|---|
+| `superadmin` | 本租户 | 允许 | 允许（平台级） | 全租户，可用 `tenant_id` 收窄 |
+| `admin` | 本租户 | 允许 | 403 | 仅本租户（指定其他租户 403） |
+| `analyst` | 仅本人 | 403 | 403 | 403 |
+| auth 关闭（演示） | 全量 | 允许 | 允许 | 全量 |
+
+两条容易踩错的边界：
+
+- **超管不是"读全库"**：`superadmin` 在普通检索里仍只读本租户数据，平台级身份只影响运维接口；租户隔离不因角色提升而绕过。
+- **`bm25_*` 为什么只给超管**：它操作进程内全局倒排索引与全库快照，租户管理员调用会连带重建其他租户的索引视图。
+
+#### 会话（checkpointer）命名空间
+
+`thread_id` 由客户端提供，但写进 LangGraph checkpointer 的 key 是
+`<tenant>:u<owner_id>:<thread_id>`（auth 关闭时为 `anonymous:<thread_id>`）：
+
+- REST（`/api/search/chat`、`/api/search/chat/stream`）与 MCP（`agentic_search`）共用同一套拼接与校验，任一侧都不再各自加前缀；
+- 原始 `thread_id` 只允许字母、数字、点、下划线、连字符（1-128），`:` 被禁止以免与分隔符冲突；REST 非法值直接 422，MCP 非法值返回可读的 `ToolError`；
+- 因此两个用户复用同一个 `thread_id` 时，落到的是不同 checkpointer key —— 越权读历史从"需要额外检查"变成"无法寻址"。
+
 ### PII、提示词注入与引用强校验
 
 - 文档入库前对手机号、身份证、邮箱、银行卡、API Key 等做脱敏，并记录 `pii_types`；

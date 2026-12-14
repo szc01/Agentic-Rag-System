@@ -2,6 +2,8 @@
 from pydantic import BaseModel, Field
 from typing import Optional
 
+from app.thread_ids import THREAD_ID_PATTERN
+
 
 class CitationItem(BaseModel):
     """引用来源"""
@@ -29,7 +31,13 @@ class SearchRequest(BaseModel):
         default=None, description="多轮对话历史（最近的 user/assistant 消息，用于指代消解）"
     )
     thread_id: Optional[str] = Field(
-        default=None, description="会话 ID（非空时启用 checkpointer 跨请求恢复历史）"
+        default=None,
+        pattern=THREAD_ID_PATTERN,
+        description=(
+            "会话 ID（非空时启用 checkpointer 跨请求恢复历史）。"
+            "只允许字母、数字、点、下划线、连字符，长度 1-128；"
+            "服务端会拼上租户+用户命名空间后再作为 checkpointer key。"
+        ),
     )
 
 

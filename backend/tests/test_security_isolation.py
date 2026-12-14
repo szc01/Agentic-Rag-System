@@ -286,6 +286,70 @@ class TestUsageAndDataset:
         assert all(item["expected_evidence"] for item in E2E_EVAL_ITEMS)
 
 
+class TestScopeRequiredWhenAuthEnabled:
+    """F07：auth 开启后，检索链路不允许「scope=None 等于全库」的隐性放行。
+
+    `AccessScope` 的 `is_admin=True/demo_mode=True` 默认值是为了让本地演示零配置，
+    但它同时意味着「谁忘了传 scope，谁就拿到全租户数据」。鉴权开启时必须是硬错误。
+    """
+
+    @pytest.mark.asyncio
+    async def test_hybrid_search_requires_explicit_scope(self, monkeypatch):
+        from app import settings
+
+        monkeypatch.setattr(settings, "auth_enabled", True)
+        retriever = HybridRetriever(reranker_enabled=False)
+
+        with pytest.raises(ValueError, match="access_scope"):
+            await retriever.hybrid_search("q", [0.1] * 8, object(), top_k=5, access_scope=None)
+
+    @pytest.mark.asyncio
+    async def test_hybrid_search_allows_none_when_auth_disabled(self, monkeypatch):
+        """演示模式（auth off）行为不变：不传 scope 仍按默认全量检索。"""
+        from app import settings
+
+        monkeypatch.setattr(settings, "auth_enabled", False)
+        retriever = HybridRetriever(reranker_enabled=False)
+
+        async def noop_index(_db):
+            return None
+
+        async def empty_vector(*_a, **_k):
+            return []
+
+        monkeypatch.setattr(retriever, "ensure_index", noop_index)
+        monkeypatch.setattr(retriever, "_bm25_search", lambda *_a, **_k: [])
+        monkeypatch.setattr(retriever, "_vector_search", empty_vector)
+
+        assert await retriever.hybrid_search(
+            "q", [0.1] * 8, object(), top_k=5, access_scope=None
+        ) == []
+
+    @pytest.mark.asyncio
+    async def test_retrieval_agent_refuses_before_embedding(self, monkeypatch):
+        """检索 Agent 也必须在向量化之前拦住，而不是先烧一次 embedding 再报错。"""
+        from app import settings
+        from app.services.agents import retrieval as retrieval_mod
+        from app.services.agents.retrieval import RetrievalAgent
+        from app.services.agents.types import SubQuery
+
+        monkeypatch.setattr(settings, "auth_enabled", True)
+        embedded: list[str] = []
+        monkeypatch.setattr(
+            retrieval_mod,
+            "embedding_service",
+            SimpleNamespace(embed_query=lambda q: embedded.append(q) or [0.1] * 8),
+        )
+
+        agent = RetrievalAgent()
+        with pytest.raises(RuntimeError, match="access_scope"):
+            await agent.retrieve(
+                {"plan": [SubQuery("q")], "current_query_index": 0},
+                object(),
+            )
+        assert embedded == [], "缺 scope 时不应先做向量化"
+
+
 class TestRetryableIngestionJob:
     @pytest.mark.asyncio
     async def test_job_retries_then_succeeds(self, monkeypatch):

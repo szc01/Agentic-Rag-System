@@ -67,7 +67,8 @@ async def get_access_scope(
     return AccessScope(
         tenant_id=user.tenant_id or DEFAULT_TENANT_ID,
         owner_id=user.id,
-        is_admin=user.role == "admin",
+        # 租户管理员与平台超管都能读本租户全量；超管身份不在这里越过租户边界
+        is_admin=user.role in ("admin", "superadmin"),
         demo_mode=False,
     )
 
