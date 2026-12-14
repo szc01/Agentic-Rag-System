@@ -29,8 +29,20 @@ router = APIRouter()
 os.makedirs(settings.upload_dir, exist_ok=True)
 
 
+_LEGACY_DOC_ERROR = "不支持旧版 .doc，请另存为 .docx 后上传"
+
+# 扩展名 → (magic bytes, 错误信息)。只校验二进制格式；纯文本类不做文件头校验。
+_MAGIC_HEADERS: dict[str, tuple[bytes, str]] = {
+    ".pdf": (b"%PDF-", "PDF 文件头校验失败：不是有效的 PDF（应以 %PDF- 开头）"),
+    ".docx": (b"PK\x03\x04", "DOCX 文件头校验失败：不是有效的 .docx（ZIP 容器）"),
+}
+
+
 def _validate_upload(filename: str, content: bytes) -> tuple[str, bool]:
     ext = os.path.splitext(filename)[1].lower()
+    # .doc 在任何白名单配置下都拒绝：python-docx 只认 .docx，.doc 按字节读必是乱码。
+    if ext == ".doc":
+        return _LEGACY_DOC_ERROR, False
     allowed = {item.strip() for item in settings.allowed_extensions.split(",") if item.strip()}
     if ext not in allowed:
         return (
@@ -39,6 +51,9 @@ def _validate_upload(filename: str, content: bytes) -> tuple[str, bool]:
         )
     if len(content) > settings.max_upload_size_mb * 1024 * 1024:
         return f"文件超过 {settings.max_upload_size_mb}MB 限制", False
+    magic = _MAGIC_HEADERS.get(ext)
+    if magic and not content.startswith(magic[0]):
+        return magic[1], False
     return "", True
 
 

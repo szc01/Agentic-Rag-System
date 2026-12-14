@@ -17,6 +17,10 @@ class ParsedBlock:
     # metadata 可包含: page_num, section_title, is_table, is_code, source_type
 
 
+class UnsupportedFileFormat(ValueError):
+    """文件扩展名没有对应解析器（例如旧版 .doc、未知后缀）。"""
+
+
 class DocumentParser:
     """
     统一文档解析入口。
@@ -57,9 +61,9 @@ class DocumentParser:
 
         parser_func = self._parsers.get(ext)
         if not parser_func:
-            logger.warning(f"不支持的文件类型: {ext}，尝试按纯文本读取")
-            yield from self._parse_text(path)
-            return
+            # 不能回退纯文本：.doc / .xyz 按文本读只会产生乱码块，
+            # 把「格式不支持」推迟成下游的检索质量事故。
+            raise UnsupportedFileFormat(f"不支持的文件类型: {ext or 'unknown'}")
 
         try:
             yield from parser_func(path)

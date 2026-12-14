@@ -31,14 +31,27 @@ class TestDocumentParser:
         heading_blocks = [b for b in blocks if b.metadata.get("is_heading")]
         assert len(heading_blocks) >= 1
 
-    def test_unsupported_extension_fallback(self, tmp_path):
-        """测试不支持的文件类型回退为纯文本"""
+    def test_unsupported_extension_raises(self, tmp_path):
+        """未知扩展名必须报错，不能回退成纯文本（否则是乱码入库）"""
+        from app.services.parser import UnsupportedFileFormat
+
         p = tmp_path / "test.xyz"
         p.write_text("这是未知格式的内容", encoding="utf-8")
 
-        blocks = list(self.parser.parse(str(p)))
-        assert len(blocks) == 1
-        assert blocks[0].metadata.get("source_type") == "text"
+        with pytest.raises(UnsupportedFileFormat) as exc:
+            list(self.parser.parse(str(p)))
+        assert ".xyz" in str(exc.value)
+
+    def test_legacy_doc_extension_raises(self, tmp_path):
+        """旧版 .doc 没有解析器：必须显式拒绝，而不是按文本读"""
+        from app.services.parser import UnsupportedFileFormat
+
+        p = tmp_path / "legacy.doc"
+        p.write_bytes(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1")
+
+        with pytest.raises(UnsupportedFileFormat) as exc:
+            list(self.parser.parse(str(p)))
+        assert ".doc" in str(exc.value)
 
     def test_empty_file(self, tmp_path):
         """测试空文件"""
