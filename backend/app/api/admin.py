@@ -23,7 +23,7 @@ from app.models.document import Document
 from app.models.user import User
 from app.security import get_current_user, require_superadmin, SUPERADMIN_ROLE
 from app.services.retriever import retriever
-from app.services.bm25_persistence import load_snapshot, save_snapshot, SCHEMA_VERSION
+from app.services.bm25_persistence import load_snapshot, SCHEMA_VERSION
 from app.models.ingestion_job import IngestionJob
 from app.services.ingestion_jobs import run_ingestion_job
 
@@ -168,41 +168,24 @@ async def bm25_status(db: AsyncSession = Depends(get_db)):
 
 @router.post("/bm25_rebuild", dependencies=[Depends(require_superadmin)])
 async def bm25_rebuild(db: AsyncSession = Depends(get_db)):
-    """强制丢弃 PG 快照，从 chunks 表全量重建 BM25 索引并立刻落盘。
+    """强制丢弃内存索引，从 chunks 表全量重建 BM25 并立刻落盘。
 
     用途：
       - 排查索引异常时一键重建
       - 上传文档后想立刻校验索引完整性
-    """
-    # 1. 强制重置内存索引
-    retriever._reset_index()
-    # 2. 全量重建
-    from sqlalchemy import select
-    from app.models.chunk import Chunk
 
-    result = await db.execute(
-        select(Chunk.id, Chunk.content, Chunk.tenant_id, Chunk.owner_id)
-    )
-    rows = result.all()
-    chunks = [
-        {
-            "chunk_id": r.id,
-            "content": r.content,
-            "tenant_id": r.tenant_id,
-            "owner_id": r.owner_id,
-        }
-        for r in rows
-    ]
-    retriever.build_bm25_index(chunks)
-    # 3. 落盘
-    ok = await save_snapshot(retriever, db)
-    if not ok:
+    重建逻辑收敛到 ``retriever.rebuild_from_db``：读库、重建、落盘都在索引写锁内，
+    管理端重建与文档增量写入不会互相插队；这里不再自己 ``_reset_index()`` + 拼 SQL
+    （锁外清空会短暂暴露空索引，且与 retriever 内部实现重复、容易漂移）。
+    """
+    chunk_count, vocab_size, saved_ok = await retriever.rebuild_from_db(db)
+    if not saved_ok:
         raise HTTPException(
             status_code=500,
             detail="BM25 重建后落盘失败（详细见服务端日志）",
         )
     return {
         "status": "rebuilt",
-        "chunk_count": len(chunks),
-        "vocab_size": len(retriever._postings),
+        "chunk_count": chunk_count,
+        "vocab_size": vocab_size,
     }

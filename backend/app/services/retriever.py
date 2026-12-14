@@ -115,6 +115,9 @@ class HybridRetriever:
         self._idf: dict[str, float] = {}
         self._idf_dirty: bool = False
         self._index_built = False
+        # 索引写锁：ensure_index 的「读快照/重建 + 落盘」和增量增删必须互斥。
+        # 只在「写」路径持有；检索读路径不抢锁，靠 build 时的整体换引用保证一致。
+        self._index_lock = asyncio.Lock()
 
         # Reranker（lazy load）
         self._reranker = None
@@ -126,18 +129,49 @@ class HybridRetriever:
     BM25_B = 0.75
     BM25_EPSILON = 0.25
 
+    def _new_staging_index(self) -> "HybridRetriever":
+        """构造一个只带空索引字段的暂存实例（不跑 __init__、不读 settings）。"""
+        staging = object.__new__(type(self))
+        staging._postings = {}
+        staging._chunk_freqs = {}
+        staging._doc_lengths = {}
+        staging._doc_freq = {}
+        staging._chunk_ids = set()
+        staging._chunk_scopes = {}
+        staging._total_tokens = 0
+        staging._idf = {}
+        staging._idf_dirty = False
+        staging._index_built = False
+        return staging
+
+    def _install_index(self, staging: "HybridRetriever") -> None:
+        """把暂存索引整体换入：只替换引用，读者不会看到「已清空、未填充」的中间态。"""
+        self._postings = staging._postings
+        self._chunk_freqs = staging._chunk_freqs
+        self._doc_lengths = staging._doc_lengths
+        self._doc_freq = staging._doc_freq
+        self._chunk_ids = staging._chunk_ids
+        self._chunk_scopes = staging._chunk_scopes
+        self._total_tokens = staging._total_tokens
+        self._idf = staging._idf
+        self._idf_dirty = True
+        self._index_built = True
+
     def build_bm25_index(self, chunks: list[dict]):
-        """从 chunks 列表全量构建 BM25 倒排索引（首次加载 / 全量重建）。"""
-        self._reset_index()
+        """从 chunks 列表全量构建 BM25 倒排索引（首次加载 / 全量重建）。
+
+        先在暂存结构上建完再整体换引用：并发检索的读者要么看到旧索引，要么看到
+        新索引，不会撞上「_reset_index() 之后、填充之前」的空索引窗口。
+        """
+        staging = self._new_staging_index()
         for ch in chunks:
-            self._add_chunk(
+            staging._add_chunk(
                 ch["chunk_id"],
                 self._tokenize(ch["content"]),
                 tenant_id=ch.get("tenant_id", "default"),
                 owner_id=ch.get("owner_id"),
             )
-        self._index_built = True
-        self._idf_dirty = True
+        self._install_index(staging)
         logger.info(f"BM25 索引构建完成，共 {len(self._chunk_ids)} 个分片")
 
     async def ensure_index(self, db):
@@ -145,53 +179,83 @@ class HybridRetriever:
 
         启动期 cold start 时实测加载 ≈25ms，远快于全量重建 ≈1.8s（402 chunks）。
         快照校验失败（schema 不兼容 / 与 chunks 表脱钩）会自动 fallback 到全量重建。
+
+        「加载/重建 + 落盘」整段在 ``_index_lock`` 内，锁内二次检查 ``_index_built``，
+        保证并发首查只构建一次（否则多个协程会重复建索引并互相覆盖）。
         """
         if self._index_built:
             return
-        # 0. 优先尝试 PG 快照加载（Day 9 Task 4）
-        from app.services.bm25_persistence import load_snapshot, apply_snapshot, save_snapshot
+        async with self._index_lock:
+            if self._index_built:
+                return
+            # 0. 优先尝试 PG 快照加载（Day 9 Task 4）
+            from app.services.bm25_persistence import load_snapshot, apply_snapshot, save_snapshot
 
-        snap = await load_snapshot(db)
-        if snap is not None:
-            apply_snapshot(self, snap)
-            return
+            snap = await load_snapshot(db)
+            if snap is not None:
+                apply_snapshot(self, snap)
+                return
 
-        # 1. Fallback：全量从 PG 重建 → 立刻落盘，下次启动走快照路径
-        chunks = await self._load_chunks_from_db(db)
-        self.build_bm25_index(chunks)
-        await save_snapshot(self, db)
+            # 1. Fallback：全量从 PG 重建 → 立刻落盘，下次启动走快照路径
+            chunks = await self._load_chunks_from_db(db)
+            self.build_bm25_index(chunks)
+            await save_snapshot(self, db)
+
+    async def rebuild_from_db(self, db) -> tuple[int, int, bool]:
+        """全量重建：持索引锁完成「读库 → 重建 → 落盘」。
+
+        返回 ``(chunk_count, vocab_size, saved_ok)``；``saved_ok=False`` 表示内存索引
+        已重建但快照落盘失败，由调用方决定是否报错（管理端据此返回 500）。
+
+        先 ``await`` 查库、再同步 reset+build：查库期间旧索引仍然完整可查，
+        不会出现「先清空、再等数据库」的空索引窗口。
+        """
+        from app.services.bm25_persistence import save_snapshot
+
+        async with self._index_lock:
+            chunks = await self._load_chunks_from_db(db)
+            self.build_bm25_index(chunks)
+            ok = await save_snapshot(self, db)
+            return len(chunks), len(self._postings), ok
 
     async def add_chunks(self, chunks: list[dict], db) -> None:
-        """增量新增 chunks（若索引尚未构建，先全量加载现有 chunk，避免残缺索引）。"""
+        """增量新增 chunks（若索引尚未构建，先全量加载现有 chunk，避免残缺索引）。
+
+        ``ensure_index`` 必须在锁外先完成：它自己不持锁，但若在锁内调用，首次
+        cold start 就会「持锁 → ensure_index 再申请同一把锁」而死锁。
+        """
         await self.ensure_index(db)
-        changed = False
-        for ch in chunks:
-            changed |= self._add_chunk(
-                ch["chunk_id"],
-                self._tokenize(ch["content"]),
-                tenant_id=ch.get("tenant_id", "default"),
-                owner_id=ch.get("owner_id"),
-            )
-        self._index_built = True
-        if changed:
-            self._idf_dirty = True
-            # Day 9 Task 4：增量新增后落盘快照
-            from app.services.bm25_persistence import save_snapshot
-            await save_snapshot(self, db)
+        async with self._index_lock:
+            changed = False
+            for ch in chunks:
+                changed |= self._add_chunk(
+                    ch["chunk_id"],
+                    self._tokenize(ch["content"]),
+                    tenant_id=ch.get("tenant_id", "default"),
+                    owner_id=ch.get("owner_id"),
+                )
+            self._index_built = True
+            if changed:
+                self._idf_dirty = True
+                # Day 9 Task 4：增量新增后落盘快照
+                from app.services.bm25_persistence import save_snapshot
+                await save_snapshot(self, db)
 
     async def remove_chunks(self, chunk_ids: list[int], db) -> None:
         """增量删除 chunks（幂等：不存在的 chunk_id 直接跳过）。"""
         await self.ensure_index(db)
-        changed = False
-        for cid in chunk_ids:
-            changed |= self._remove_chunk(cid)
-        if changed:
-            self._idf_dirty = True
-            # Day 9 Task 4：增量删除后落盘快照
-            from app.services.bm25_persistence import save_snapshot
-            await save_snapshot(self, db)
+        async with self._index_lock:
+            changed = False
+            for cid in chunk_ids:
+                changed |= self._remove_chunk(cid)
+            if changed:
+                self._idf_dirty = True
+                # Day 9 Task 4：增量删除后落盘快照
+                from app.services.bm25_persistence import save_snapshot
+                await save_snapshot(self, db)
 
     def _reset_index(self) -> None:
+        """清空索引（仅供测试/诊断；生产重建走 ``rebuild_from_db``，它在锁内整体换引用）。"""
         self._postings = {}
         self._chunk_freqs = {}
         self._doc_lengths = {}
@@ -358,6 +422,7 @@ class HybridRetriever:
         mode: str = "hybrid",
         enhance: str = "auto",
         access_scope=None,
+        rerank_override: bool | None = None,
     ) -> list[RetrievalResult]:
         """
         执行检索，返回排序后的结果列表。
@@ -374,6 +439,10 @@ class HybridRetriever:
             enhance: 查询增强开关。
                   "auto"（默认）= 读 config 的 query_rewrite_enabled / hyde_enabled；
                   "none" = 不增强；"rewrite" = 查询改写；"hyde" = HyDE。
+            access_scope: 鉴权范围。
+            rerank_override: 本次调用的精排开关，``None`` = 沿用实例配置。查询改写内部
+                  用它让子查询召回跳过精排，而不是去改写 ``self.reranker_enabled``
+                  （实例是进程级单例，改字段会被并发请求看见）。
 
         Returns:
             排序后的 RetrievalResult 列表（已回填 content/document_title/metadata）
@@ -389,12 +458,22 @@ class HybridRetriever:
             raise ValueError("鉴权开启时检索必须显式提供 access_scope")
 
         k = top_k or self.top_k
+        # 本次调用的精排开关（局部变量，绝不改实例字段）
+        use_reranker = (
+            self.reranker_enabled if rerank_override is None else rerank_override
+        )
 
         # 查询增强（rewrite / hyde）：在进入单次检索前按开关分派
         use_rewrite, use_hyde = self._resolve_enhance(enhance)
         if use_rewrite:
             return await self._search_with_rewrite(
-                query, query_embedding, db, k, mode, access_scope=access_scope
+                query,
+                query_embedding,
+                db,
+                k,
+                mode,
+                access_scope=access_scope,
+                reranker_enabled=use_reranker,
             )
         if use_hyde:
             hypo_emb = await self._hyde_embedding(query)
@@ -402,7 +481,7 @@ class HybridRetriever:
                 query_embedding = hypo_emb  # BM25 一路仍用原始 query 文本
 
         # 候选集大小：启用 Reranker 时先粗排取更多候选（默认 20）再精排
-        candidate_k = max(k, self.rerank_candidates) if self.reranker_enabled else k
+        candidate_k = max(k, self.rerank_candidates) if use_reranker else k
 
         # 0. 确保 BM25 索引就绪（首次/失效后从 PG 重建）
         await self.ensure_index(db)
@@ -439,7 +518,7 @@ class HybridRetriever:
         )
 
         # 5. Reranker 精排（对 top-N 候选重排后截断到 k）
-        if self.reranker_enabled and len(results) > k:
+        if use_reranker and len(results) > k:
             results = await self._safe_rerank(query, results, k)
 
         try:
@@ -472,52 +551,55 @@ class HybridRetriever:
         k: int,
         mode: str,
         access_scope=None,
+        reranker_enabled: bool | None = None,
     ) -> list[RetrievalResult]:
         """查询改写：原始 query + LLM 改写变体分别召回（无精排），RRF 合并候选后统一精排。
 
         设计：每个变体先做「BM25+向量+RRF」粗召回取候选（candidate_k），合并去重后
         只对合并候选做一次 Reranker 精排——既避免对每个变体重复精排，又让精排在更大的
         合并候选集上工作（两段式召回→精排）。
+
+        子查询召回要「跳过精排」时通过 ``rerank=False`` 传给 ``hybrid_search``；
+        这里不改写 ``self.reranker_enabled``——它是进程级单例字段，来回赋值会让并发
+        请求读到「被别人临时关掉精排」的状态，且 ``finally`` 恢复值也可能被覆盖。
         """
         from app.services.query_enhance import query_enhancer
         from app.services.embedding import embedding_service
 
         variants = await query_enhancer.rewrite(query)
-        candidate_k = max(k, self.rerank_candidates) if self.reranker_enabled else k
+        use_reranker = self.reranker_enabled if reranker_enabled is None else reranker_enabled
+        candidate_k = max(k, self.rerank_candidates) if use_reranker else k
 
         result_lists: list[list[RetrievalResult]] = []
-        saved = self.reranker_enabled
-        self.reranker_enabled = False  # 子查询召回不做精排
-        try:
+        result_lists.append(
+            await self.hybrid_search(
+                query,
+                query_embedding,
+                db,
+                top_k=candidate_k,
+                mode=mode,
+                enhance="none",
+                access_scope=access_scope,
+                rerank_override=False,  # 子查询召回不做精排
+            )
+        )
+        for q in variants:
+            emb = await asyncio.to_thread(embedding_service.embed_query, q)
             result_lists.append(
                 await self.hybrid_search(
-                    query,
-                    query_embedding,
+                    q,
+                    emb,
                     db,
                     top_k=candidate_k,
                     mode=mode,
                     enhance="none",
                     access_scope=access_scope,
+                    rerank_override=False,  # 子查询召回不做精排
                 )
             )
-            for q in variants:
-                emb = await asyncio.to_thread(embedding_service.embed_query, q)
-                result_lists.append(
-                    await self.hybrid_search(
-                        q,
-                        emb,
-                        db,
-                        top_k=candidate_k,
-                        mode=mode,
-                        enhance="none",
-                        access_scope=access_scope,
-                    )
-                )
-        finally:
-            self.reranker_enabled = saved
 
         merged = self._rrf_merge_results(result_lists, candidate_k)
-        if self.reranker_enabled and len(merged) > k:
+        if use_reranker and len(merged) > k:
             merged = await self._safe_rerank(query, merged, k)
         return merged[:k]
 
