@@ -143,6 +143,18 @@ pip install -r requirements.txt
 
 > 若本机连不上 huggingface.co，设置镜像：`export HF_ENDPOINT=https://hf-mirror.com`。首次运行自动下载 BGE Embedding 与 Reranker（合计约 2.3GB）。
 
+#### Embedding 配置（换模型前必读）
+
+| 变量 | 默认值 | 说明 |
+|---|---|---|
+| `EMBEDDING_MODEL` | `BAAI/bge-large-zh-v1.5` | 模型名，`EmbeddingService` 构造时读取 |
+| `EMBEDDING_DEVICE` | `cpu` | 推理设备；用 `cuda` 需装对应 torch |
+| `EMBEDDING_DIMENSION` | `1024` | 必须等于模型实际输出维度，并与 `chunks.embedding` 列/迁移里的维度一致 |
+| `EMBEDDING_QUERY_PREFIX` | `为这个句子生成表示以用于检索相关文章：` | 只加在**查询**侧，入库文本不加；换非 BGE 模型时置空 |
+
+- 四个变量由模块级单例 `embedding_service = EmbeddingService()` 在进程启动时读取，**改 `.env` 后必须重启**，热改不生效。
+- 换模型要三件事一起做：改 `EMBEDDING_MODEL`、改 `EMBEDDING_DIMENSION`（含表结构/迁移）、重建全部向量。维度不一致时首次 `embed_texts` 直接抛 `RuntimeError`（信息含模型名、实际维度、配置维度），不会降级成 warning 继续跑出错误检索结果。
+
 ### 3. 启动服务
 
 ```bash

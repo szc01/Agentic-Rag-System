@@ -59,6 +59,8 @@ class Settings(BaseSettings):
     embedding_model: str = "BAAI/bge-large-zh-v1.5"
     embedding_device: str = "cpu"
     embedding_dimension: int = 1024
+    # BGE 系列要求「查询侧」加指令前缀（文档侧不加）；换非 BGE 模型时置空。
+    embedding_query_prefix: str = "为这个句子生成表示以用于检索相关文章："
 
     # Reranker
     reranker_model: str = "BAAI/bge-reranker-base"
