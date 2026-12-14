@@ -4,6 +4,7 @@ F01 补充：checkpointer 的 thread key 必须是「租户 + 用户 + 原始 th
 跨用户复用同一 thread_id 时不是「需要额外检查」而是「无法寻址」。
 """
 from contextlib import contextmanager
+import logging
 from unittest.mock import patch
 
 import pytest
@@ -194,6 +195,31 @@ class TestThreadNamespaceIsolation:
 
         assert "第一问" in _contents(seen[1][1])
         assert "这是答案" in _contents(seen[1][1])
+
+
+class TestCheckpointerConfig:
+    """F08：只启用进程内 InMemorySaver，配置里不再有「Postgres 已启用」的误导项。"""
+
+    def test_build_checkpointer_returns_in_memory(self):
+        from langgraph.checkpoint.memory import InMemorySaver
+
+        from app.graph import _build_checkpointer
+
+        assert isinstance(_build_checkpointer(), InMemorySaver)
+
+    def test_build_checkpointer_logs_process_limits(self, caplog):
+        from app import graph as G
+
+        with caplog.at_level(logging.INFO):
+            G._build_checkpointer()
+
+        assert "仅当前进程" in caplog.text
+        assert "多 worker" in caplog.text
+
+    def test_settings_no_longer_expose_postgres_uri(self):
+        from app.config import settings
+
+        assert not hasattr(settings, "checkpoint_postgres_uri")
 
 
 class TestGraphBoundaryValidatesThreadId:

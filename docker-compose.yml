@@ -13,7 +13,6 @@ services:
     environment:
       DATABASE_URL: postgresql+asyncpg://rag_user:rag_pass@postgres:5432/rag_db
       SYNC_DATABASE_URL: postgresql://rag_user:rag_pass@postgres:5432/rag_db
-      CHECKPOINT_POSTGRES_URI: postgresql://rag_user:rag_pass@postgres:5432/rag_db
       REDIS_URL: redis://redis:6379/0
       UPLOAD_DIR: /data/uploads
       HF_HOME: /models/huggingface

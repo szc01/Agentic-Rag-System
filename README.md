@@ -351,6 +351,10 @@ python scripts/eval_end_to_end.py --limit 66
 - 原始 `thread_id` 只允许字母、数字、点、下划线、连字符（1-128），`:` 被禁止以免与分隔符冲突；REST 非法值直接 422，MCP 非法值返回可读的 `ToolError`；
 - 因此两个用户复用同一个 `thread_id` 时，落到的是不同 checkpointer key —— 越权读历史从"需要额外检查"变成"无法寻址"。
 
+#### 会话持久化限制
+
+会话历史保存在**进程内** `InMemorySaver`：重启即丢，多 worker 部署时同一 `thread_id` 会按进程隔离（不保证命中同一份历史）。当前不承诺跨进程持久化，**Postgres checkpointer 未启用**（`CHECKPOINT_POSTGRES_URI` 配置项已移除，避免"配了 URI 就等于持久化"的误解）。
+
 ### PII、提示词注入与引用强校验
 
 - 文档入库前对手机号、身份证、邮箱、银行卡、API Key 等做脱敏，并记录 `pii_types`；

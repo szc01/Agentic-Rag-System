@@ -185,27 +185,20 @@ _compiled_graph = None
 
 
 def _build_checkpointer():
-    """构建 LangGraph checkpointer 用于会话状态持久化。
+    """构建 LangGraph checkpointer：当前只启用进程内 InMemorySaver。
 
-    优先使用 Postgres（需安装 langgraph-checkpoint-postgres，且配置了
-    checkpoint_postgres_uri）；否则回退到内存 InMemorySaver（单进程内跨请求
-    恢复会话，足以支撑本地部署的多轮问答）。
+    限制（README「会话持久化限制」有同步说明）：会话历史只存在于当前进程，
+    重启即丢、多 worker 之间互不可见（同一 thread_id 会落到不同进程）。
+    之前的 PostgresSaver 分支依赖未安装的 langgraph-checkpoint-postgres，
+    且 from_conn_string 是上下文管理器语义、直接当 saver 用本身不可用，
+    留着只会让人以为「配了 URI 就持久化」，故整段删除。
     """
-    from app.config import settings
-
-    uri = settings.checkpoint_postgres_uri
-    if uri:
-        try:
-            from langgraph.checkpoint.postgres import PostgresSaver
-            saver = PostgresSaver.from_conn_string(uri)
-            saver.setup()  # 幂等建 checkpoint 表
-            logger.info("已启用 Postgres checkpointer（跨进程会话持久化）")
-            return saver
-        except Exception as e:  # 缺包 / 连不上库时优雅降级
-            logger.warning(f"Postgres checkpointer 初始化失败，回退内存: {e}")
-
     from langgraph.checkpoint.memory import InMemorySaver
-    logger.info("已启用内存 checkpointer（单进程内跨请求会话恢复）")
+
+    logger.info(
+        "已启用内存 checkpointer（仅当前进程有效；重启或多 worker 会丢失/隔离会话；"
+        "Postgres checkpointer 未启用）"
+    )
     return InMemorySaver()
 
 

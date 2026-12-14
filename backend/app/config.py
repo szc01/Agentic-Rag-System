@@ -123,7 +123,8 @@ class Settings(BaseSettings):
     port: int = 8000
 
     # === LangGraph Checkpointer ===
-    checkpoint_postgres_uri: str = ""
+    # 当前只使用进程内 InMemorySaver（重启/多 worker 会丢会话），不再提供
+    # CHECKPOINT_POSTGRES_URI 配置项，避免被误认为已支持跨进程持久化。
 
     # === 文件上传 ===
     upload_dir: str = "./uploads"
