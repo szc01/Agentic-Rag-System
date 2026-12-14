@@ -192,8 +192,10 @@
       currentTurnId = null;
       enableSearch(true);
     } else if (event === 'error') {
-      const body = currentTurnBody();
-      if (body) body.innerHTML = '<span class="msg-error">出错了：' + esc(data.message || '未知错误') + '</span>';
+      // 保留错误态：answer 置空，交给 finalizeTurn/renderTurn 统一渲染，
+      // 这样刷新页面从 localStorage 恢复时也不会退回「思考中…」或半截答案。
+      turn.answer = '';
+      turn.error = data.message || '未知错误';
       finalizeTurn(turn);
       currentTurnId = null;
       enableSearch(true);
@@ -266,9 +268,11 @@
 
     const body = document.createElement('div');
     body.className = 'msg-body markdown-body';
-    body.innerHTML = turn.answer
-      ? renderMarkdown(turn.answer)
-      : '<span class="msg-typing">思考中…</span>';
+    body.innerHTML = turn.error
+      ? '<span class="msg-error">出错了：' + esc(turn.error) + '</span>'
+      : (turn.answer
+        ? renderMarkdown(turn.answer)
+        : '<span class="msg-typing">思考中…</span>');
     asst.appendChild(body);
 
     const meta = document.createElement('div');
@@ -341,7 +345,12 @@
       const body = wrap.querySelector('.msg-assistant .msg-body');
       if (body) {
         body.classList.remove('streaming');
-        if (turn.answer) body.innerHTML = renderMarkdown(turn.answer);
+        // 错误态优先：不允许用 turn.answer（可能是空串或半截 token）覆盖错误提示
+        if (turn.error) {
+          body.innerHTML = '<span class="msg-error">出错了：' + esc(turn.error) + '</span>';
+        } else if (turn.answer) {
+          body.innerHTML = renderMarkdown(turn.answer);
+        }
       }
       updateTurnMeta(turn, wrap);
       renderTurnCitations(turn, wrap);
@@ -392,11 +401,8 @@
         question: question, top_k: 5, use_agentic: useAgentic, history: buildHistory(),
       }, handleStreamEvent);
     } catch (e) {
-      const wrap = currentTurnWrap();
-      if (wrap) {
-        const body = wrap.querySelector('.msg-assistant .msg-body');
-        if (body) body.innerHTML = '<span class="msg-error">请求失败：' + esc(e.message) + '</span>';
-      }
+      turn.answer = '';
+      turn.error = e.message || '未知错误';
       finalizeTurn(turn);
       currentTurnId = null;
       resetTrace();

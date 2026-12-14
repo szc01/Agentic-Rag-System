@@ -13,6 +13,29 @@ class CitationValidationError(ValueError):
     """Raised when an answer has missing or out-of-range citation markers."""
 
 
+# 引用标记的唯一解析口径：`[1]`、`[12]`……流式校验与终态校验共用，
+# 避免「流式放行一半、末尾兜底换答案」的两套规则互相漂移。
+CITATION_MARKER_RE = re.compile(r"\[(\d+)\]")
+
+
+def find_citation_markers(text: str) -> list[int]:
+    """按出现顺序返回文本中的全部引用编号（含重复）。"""
+    return [int(n) for n in CITATION_MARKER_RE.findall(text or "")]
+
+
+def assert_citation_markers_in_range(text: str, chunk_count: int) -> None:
+    """文本里出现任何越界引用编号就抛 ``CitationValidationError``。
+
+    流式合成每推一个 token 都要过这道闸：越界标记一旦推出就再也收不回来，
+    只靠末尾 ``enforce_citations`` 兜底等于把 `[9]` 送到用户屏幕上再删。
+    """
+    for ref in find_citation_markers(text):
+        if ref < 1 or ref > chunk_count:
+            raise CitationValidationError(
+                f"引用编号 [{ref}] 超出范围（可用片段 {chunk_count} 条）"
+            )
+
+
 @dataclass
 class FormattedCitation:
     """格式化后的引用"""
@@ -109,7 +132,7 @@ def enforce_citations(
     if not text:
         return NO_CITATION_ANSWER, [], False
 
-    refs = sorted({int(n) for n in re.findall(r"\[(\d+)\]", text)})
+    refs = sorted(set(find_citation_markers(text)))
     if not refs:
         return NO_CITATION_ANSWER, [], False
     if any(ref < 1 or ref > len(source_chunks) for ref in refs):

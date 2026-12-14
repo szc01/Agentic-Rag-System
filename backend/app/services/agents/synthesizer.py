@@ -13,7 +13,11 @@ from app.config import settings
 from app.services.agents.types import GraphState, Citation, CriticVerdict
 from app.security_guard import redact_pii, wrap_untrusted_document
 from app.usage import record_llm_usage
-from app.utils.citation import NO_CITATION_ANSWER, enforce_citations
+from app.utils.citation import (
+    NO_CITATION_ANSWER,
+    assert_citation_markers_in_range,
+    enforce_citations,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -273,14 +277,20 @@ class SynthesizerAgent:
         ]
 
         parts: list[str] = []
+        buffer = ""
         async for chunk in self.llm.astream(messages):
             record_llm_usage(chunk, settings.llm_model)
             token = self._chunk_to_text(chunk)
             if token:
+                # 先并入累计文本再校验，然后才 yield：越界编号在推出前就抛
+                # CitationValidationError；用累计文本而非单 token，是为了接住
+                # "[" + "9]" 这种被切到两个 chunk 里的标记。
                 parts.append(token)
+                buffer += token
+                assert_citation_markers_in_range(buffer, len(chunks))
                 yield ("token", token)
 
-        raw_answer = "".join(parts).strip()
+        raw_answer = buffer.strip()
         raw_answer = redact_pii(raw_answer).text
         citations = self._extract_inline_citations(raw_answer, chunks)
         confidence = critic_verdict.confidence if critic_verdict else 0.7
