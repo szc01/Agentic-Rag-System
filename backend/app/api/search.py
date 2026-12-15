@@ -19,7 +19,12 @@ from app.services.embedding import embedding_service
 from app.security_guard import guard_user_input, redact_pii
 from app.usage import track_usage
 from app.utils.history import normalize_history
-from app.utils.citation import CITATION_CHUNK_CONTENT_LIMIT, citation_page_num
+from app.utils.citation import (
+    CITATION_CHUNK_CONTENT_LIMIT,
+    INSUFFICIENT_EVIDENCE_ANSWER,
+    citation_page_num,
+)
+from app.services.evidence import has_sufficient_evidence
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +46,22 @@ async def _single_round_search(
         top_k=top_k,
         access_scope=access_scope,
     )
+
+    # F21：同一套证据门限（rerank 优先、无 rerank 用 vector）。
+    # 单轮本来就不调 LLM，但低相关度片段拼出来的「答案」同样会误导用户。
+    if not has_sufficient_evidence(results):
+        return {
+            "answer": INSUFFICIENT_EVIDENCE_ANSWER,
+            "citations": [],
+            "confidence_score": 0.0,
+            "citation_valid": False,
+            "trace": {
+                "iterations": 0,
+                "sub_queries": [q],
+                "chunks_retrieved": len(results),
+                "critic_verdict": None,
+            },
+        }
 
     citations = [
         {

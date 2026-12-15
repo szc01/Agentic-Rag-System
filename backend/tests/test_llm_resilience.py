@@ -441,8 +441,9 @@ class TestSynthesizerDegradation:
 
     @pytest.mark.asyncio
     async def test_sync_fallback_without_chunks_is_refusal(self):
+        """F21：零检索结果由证据门限直接拒答，不再走到 LLM 失败后的降级分支。"""
         from app.services.agents.synthesizer import synthesizer_agent
-        from app.utils.citation import NO_CITATION_ANSWER
+        from app.utils.citation import INSUFFICIENT_EVIDENCE_ANSWER
 
         mock_llm = MagicMock()
         mock_llm.ainvoke = AsyncMock(side_effect=ConnectionError("断了"))
@@ -451,9 +452,11 @@ class TestSynthesizerDegradation:
         with patch.object(synthesizer_agent, "llm", mock_llm):
             result = await synthesizer_agent.synthesize(state)
 
-        assert result["answer"] == NO_CITATION_ANSWER
+        assert result["answer"] == INSUFFICIENT_EVIDENCE_ANSWER
         assert result["citation_valid"] is False
         assert result["confidence_score"] == 0.0
+        # 门限在调用 LLM 之前生效：mock 的 ConnectionError 不应被触发
+        mock_llm.ainvoke.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_report_fallback_is_minimal_markdown_with_citations(self):

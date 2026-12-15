@@ -8,6 +8,13 @@ import re
 
 NO_CITATION_ANSWER = "根据当前知识库中的可检索资料，无法给出带可靠来源引用的回答。"
 
+# F21：检索结果相关度过低时的统一拒答文案。与 NO_CITATION_ANSWER（LLM 给了答案
+# 但引用不合法）区分开：这里表示「证据本身不足，根本没调用 LLM」。
+INSUFFICIENT_EVIDENCE_ANSWER = (
+    "根据当前知识库的检索结果，没有找到与本问题足够相关的内容，"
+    "无法给出可靠回答。建议换一种问法，或先入库更相关的资料。"
+)
+
 # F20：被引原文上限。够人工核对整段论证，又不至于把整篇文档塞进响应体。
 # 与 content_snippet（固定 100 字，仅用于卡片摘要）是两个不同用途的字段。
 CITATION_CHUNK_CONTENT_LIMIT = 2000

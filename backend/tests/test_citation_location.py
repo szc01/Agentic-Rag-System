@@ -342,6 +342,9 @@ class TestSingleRoundSearch:
                         document_title="产品手册",
                         metadata={"section": "3.2 安装", "page_num": 9},
                         chunk_index=5,
+                        # 真实检索结果带精排分；F21 证据门限要求相关度达标才出引用
+                        rerank_score=0.9,
+                        vector_score=0.8,
                         final_score=0.8,
                     )
                 ]

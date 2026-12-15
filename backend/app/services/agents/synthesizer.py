@@ -22,6 +22,7 @@ from app.security_guard import redact_pii, wrap_untrusted_document
 from app.usage import record_llm_usage
 from app.utils.citation import (
     CITATION_CHUNK_CONTENT_LIMIT,
+    INSUFFICIENT_EVIDENCE_ANSWER,
     NO_CITATION_ANSWER,
     CitationValidationError,
     as_optional_int,
@@ -29,6 +30,7 @@ from app.utils.citation import (
     citation_page_num,
     enforce_citations,
 )
+from app.services.evidence import has_sufficient_evidence
 
 logger = logging.getLogger(__name__)
 
@@ -192,6 +194,10 @@ class SynthesizerAgent:
         history = state.get("history", [])
         critic_verdict: Optional[CriticVerdict] = state.get("critic_verdict")
 
+        # F21：证据不足（零结果或相关度低于门限）直接拒答，不调用 LLM。
+        if not has_sufficient_evidence(chunks):
+            return self._insufficient_evidence_result()
+
         # 构建上下文（包含完整的检索内容）
         context = self._build_context(chunks)
 
@@ -270,6 +276,10 @@ class SynthesizerAgent:
         topic = state.get("question", "")
         chunks = state.get("retrieved_chunks", [])
         critic_verdict: Optional[CriticVerdict] = state.get("critic_verdict")
+
+        # F21：报告模式同样先过证据门限，低相关度不写报告
+        if not has_sufficient_evidence(chunks):
+            return self._insufficient_evidence_result()
 
         context = self._build_context(chunks)
 
@@ -352,6 +362,14 @@ class SynthesizerAgent:
         chunks = state.get("retrieved_chunks", [])
         history = state.get("history", [])
         critic_verdict: Optional[CriticVerdict] = state.get("critic_verdict")
+
+        # F21：证据不足时先把拒答文本当成一个 token 推出（SSE 前端可见），
+        # 再给 result；done.answer 与 token 完全一致，且整个过程不触碰 LLM。
+        if not has_sufficient_evidence(chunks):
+            refusal = self._insufficient_evidence_result()
+            yield ("token", refusal["answer"])
+            yield ("result", refusal)
+            return
 
         context = self._build_context(chunks)
         messages = [
@@ -447,6 +465,17 @@ class SynthesizerAgent:
             "citation_valid": valid,
         })
 
+    # ── F21：证据不足的统一拒答 ──────────────
+    @staticmethod
+    def _insufficient_evidence_result() -> dict:
+        """证据不足拒答结果（不调 LLM、不带引用、置信度 0）。"""
+        return {
+            "answer": INSUFFICIENT_EVIDENCE_ANSWER,
+            "citations": [],
+            "confidence_score": INVALID_CITATION_CONFIDENCE,
+            "citation_valid": False,
+        }
+
     # ── F09：LLM 不可用时的抽取式降级 ──────────────
     @staticmethod
     def _fallback_title(chunk: dict) -> str:
@@ -502,6 +531,9 @@ class SynthesizerAgent:
                 "confidence_score": INVALID_CITATION_CONFIDENCE,
                 "citation_valid": False,
             }
+        # F21：降级前再判一次——低相关度片段不该被抽成「看起来像答案」的文本
+        if not has_sufficient_evidence(chunks):
+            return self._insufficient_evidence_result()
 
         raw = self._fallback_answer_text(chunks)
         citations = self._extract_inline_citations(raw, chunks)
@@ -530,6 +562,8 @@ class SynthesizerAgent:
                 "confidence_score": INVALID_CITATION_CONFIDENCE,
                 "citation_valid": False,
             }
+        if not has_sufficient_evidence(chunks):
+            return self._insufficient_evidence_result()
 
         raw = self._fallback_report_text(topic, chunks)
         citations = self._extract_inline_citations(raw, chunks)

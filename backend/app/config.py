@@ -154,6 +154,21 @@ class Settings(BaseSettings):
     agentic_max_context_chars: int = 12000  # 累计 len(content) 的字符预算
     critic_max_chunks: int = 20             # Critic 摘要里最多展示多少条
 
+    # === 证据不足门限（F21）===
+    # 检索返回了片段但相关度极低时直接拒答、不调用 LLM。final_score 是 RRF
+    # 归一化分（top 结果天然接近 1.0），不能当绝对阈值，因此只用两类绝对信号：
+    #   · rerank 优先：任一条 > 0 说明精排真的跑过（超时降级会统一置 0），
+    #     用 max(rerank) 对比 evidence_min_rerank_score；
+    #   · 否则用 max(vector) 对比 evidence_min_vector_score（1 - 余弦距离）；
+    #   · 两类都没有（只有 final/bm25 的评测/内部构造数据）时只保留「零结果」门限。
+    # 初值依据：CPU 版 bge-reranker-base 对无关文本打分通常 < 0.05，0.10 只挡
+    # 完全无关的片段；vector 0.30 取在中文 BGE 相似度的「不相关噪声上限」附近
+    # （语义相近通常 > 0.5，完全无关约 0.2-0.35），避免误杀同义改写。
+    # 关闭开关只关分数门限，零结果仍一律拒答。
+    evidence_gate_enabled: bool = True
+    evidence_min_rerank_score: float = 0.10
+    evidence_min_vector_score: float = 0.30
+
     # === 后台任务恢复（F15）===
     # 启动时（lifespan）收敛进程被杀后卡住的 queued/running 入库任务与
     # generating 报告。默认开；本地跑测试/多实例试验可关掉。
