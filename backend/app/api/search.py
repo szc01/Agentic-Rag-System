@@ -19,6 +19,7 @@ from app.services.embedding import embedding_service
 from app.security_guard import guard_user_input, redact_pii
 from app.usage import track_usage
 from app.utils.history import normalize_history
+from app.utils.citation import CITATION_CHUNK_CONTENT_LIMIT, citation_page_num
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +48,11 @@ async def _single_round_search(
             "document_title": r.document_title,
             "section": r.metadata.get("section", ""),
             "content_snippet": (r.content or "")[:100],
+            # F20：单轮路径同样给定位信息与被引原文，字段口径与 agentic 一致
+            "page_num": citation_page_num(r.metadata),
+            "chunk_index": r.chunk_index,
+            "document_id": r.document_id or None,
+            "chunk_content": (r.content or "")[:CITATION_CHUNK_CONTENT_LIMIT],
         }
         for r in results
     ]

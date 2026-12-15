@@ -32,6 +32,7 @@ from app.database import AsyncSessionLocal
 from app.security import user_from_token
 from app.access import AccessScope
 from app.thread_ids import MAX_THREAD_ID_CHARS, validate_thread_id
+from app.utils.citation import as_optional_int, citation_page_num
 
 logger = logging.getLogger(__name__)
 
@@ -158,6 +159,10 @@ async def hybrid_search(
     for i, r in enumerate(results, 1):
         section = r.metadata.get("section", "") if r.metadata else ""
         title_part = f"《{r.document_title}》" + (f" - {section}" if section else "")
+        # F20：有页码时补“第 N 页”，无页码保持原格式
+        page = citation_page_num(r.metadata)
+        if page is not None:
+            title_part += f" · 第{page}页"
         lines.append(f"[{i}] {title_part}  (score={r.final_score:.4f})\n{(r.content or '')[:300]}")
     return "\n\n".join(lines)
 
@@ -226,6 +231,10 @@ async def agentic_search(
         for i, c in enumerate(citations, 1):
             section = c.get("section", "")
             title_part = f"《{c['document_title']}》" + (f" - {section}" if section else "")
+            # F20：引用来源带页码；没有页码时输出与旧版一致
+            page = as_optional_int(c.get("page_num"))
+            if page is not None:
+                title_part += f" · 第{page}页"
             lines.append(f"[{i}] {title_part}")
     return "\n".join(lines)
 

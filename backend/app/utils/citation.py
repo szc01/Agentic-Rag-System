@@ -8,6 +8,27 @@ import re
 
 NO_CITATION_ANSWER = "根据当前知识库中的可检索资料，无法给出带可靠来源引用的回答。"
 
+# F20：被引原文上限。够人工核对整段论证，又不至于把整篇文档塞进响应体。
+# 与 content_snippet（固定 100 字，仅用于卡片摘要）是两个不同用途的字段。
+CITATION_CHUNK_CONTENT_LIMIT = 2000
+
+
+def as_optional_int(value) -> Optional[int]:
+    """把元数据里的页码/序号转成 Optional[int]；缺失、布尔、非数值一律 None。"""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def citation_page_num(metadata: Optional[dict]) -> Optional[int]:
+    """从 chunk metadata 里取页码（parser 写的是 metadata.page_num）。"""
+    if not isinstance(metadata, dict):
+        return None
+    return as_optional_int(metadata.get("page_num"))
+
 
 class CitationValidationError(ValueError):
     """Raised when an answer has missing or out-of-range citation markers."""
@@ -141,11 +162,19 @@ def enforce_citations(
     normalized = []
     for ref in refs:
         chunk = source_chunks[ref - 1]
+        metadata = chunk.get("metadata") or {}
+        content = chunk.get("content") or ""
         normalized.append({
             "chunk_id": chunk.get("chunk_id", 0),
             "document_title": chunk.get("document_title", ""),
-            "section": (chunk.get("metadata") or {}).get("section", ""),
-            "content_snippet": (chunk.get("content") or "")[:100],
+            "section": metadata.get("section", ""),
+            "content_snippet": content[:100],
+            # F20：定位信息 + 被引原文。字段只从 source chunk 的权威值补齐，
+            # 不让 LLM 在 JSON 里自报的页码/序号影响核对结果。
+            "page_num": citation_page_num(metadata),
+            "chunk_index": as_optional_int(chunk.get("chunk_index")),
+            "document_id": as_optional_int(chunk.get("document_id")),
+            "chunk_content": content[:CITATION_CHUNK_CONTENT_LIMIT],
         })
     # A provider may return a citation object with no inline marker; the
     # marker check above is the source of truth.

@@ -111,6 +111,8 @@ class RetrievalAgent:
                 "document_id": r.document_id,
                 "document_title": r.document_title,
                 "metadata": r.metadata,
+                # F20：引用定位用的片段序号（metadata.page_num 已在 metadata 里）
+                "chunk_index": r.chunk_index,
                 "scores": {
                     "bm25": round(r.bm25_score, 4),
                     "vector": round(r.vector_score, 4),

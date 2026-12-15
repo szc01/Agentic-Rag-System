@@ -409,6 +409,11 @@ def _state_to_result(final_state: dict, latency_ms: int) -> dict:
                 "document_title": c.document_title,
                 "section": c.section,
                 "content_snippet": c.content_snippet,
+                # F20：定位信息 + 被引原文（旧 Citation 对象没有这些字段时取默认值）
+                "page_num": getattr(c, "page_num", None),
+                "chunk_index": getattr(c, "chunk_index", None),
+                "document_id": getattr(c, "document_id", None),
+                "chunk_content": getattr(c, "chunk_content", "") or "",
             }
             for c in final_state.get("citations", [])
         ],
@@ -672,6 +677,11 @@ async def run_agentic_query_stream(
                 "document_title": c.document_title,
                 "section": c.section,
                 "content_snippet": c.content_snippet,
+                # F20：流式 result 与同步 result 字段保持一致
+                "page_num": getattr(c, "page_num", None),
+                "chunk_index": getattr(c, "chunk_index", None),
+                "document_id": getattr(c, "document_id", None),
+                "chunk_content": getattr(c, "chunk_content", "") or "",
             }
             for c in synth_result["citations"]
         ],

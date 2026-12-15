@@ -143,6 +143,11 @@ html, body {
 .citation-card { background: #fff; border: 1px solid var(--border); border-left: 3px solid var(--primary); border-radius: 8px; padding: 12px 14px; }
 .citation-card .cite-title { font-weight: 600; font-size: 13px; margin-bottom: 4px; }
 .citation-card .cite-snippet { color: var(--text-muted); font-size: 13px; }
+/* F20：引用定位（页码 / 片段序号）与可展开的被引原文 */
+.citation-card .cite-loc { color: var(--text-muted); font-size: 12px; margin-bottom: 4px; }
+.citation-card .cite-original { margin-top: 8px; font-size: 12px; }
+.citation-card .cite-original summary { cursor: pointer; color: var(--primary); }
+.citation-card .cite-original-body { margin-top: 6px; padding: 8px 10px; background: #f7f8fa; border-radius: 6px; color: var(--text); font-size: 12px; line-height: 1.6; white-space: pre-wrap; word-break: break-word; max-height: 240px; overflow: auto; }
 
 .btn-feedback { border: 1px solid var(--border); background: #fff; border-radius: 8px; padding: 6px 12px; cursor: pointer; }
 .btn-feedback:hover { background: #f8fafc; }

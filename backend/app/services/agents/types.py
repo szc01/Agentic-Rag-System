@@ -25,11 +25,20 @@ class CriticVerdict:
 
 @dataclass
 class Citation:
-    """引用来源"""
+    """引用来源
+
+    F20：``page_num`` / ``chunk_index`` / ``document_id`` 是可定位到原文的坐标，
+    ``chunk_content`` 是被引片段原文（上限 ``CITATION_CHUNK_CONTENT_LIMIT``），
+    供人工核对；四者都带兼容默认值，旧构造方式不受影响。
+    """
     chunk_id: int
     document_title: str
     section: str = ""
     content_snippet: str = ""
+    page_num: Optional[int] = None
+    chunk_index: Optional[int] = None
+    document_id: Optional[int] = None
+    chunk_content: str = ""
 
 
 # ── LangGraph State 定义 ────────────────────────

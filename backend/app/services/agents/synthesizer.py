@@ -21,9 +21,12 @@ from app.services.llm import (
 from app.security_guard import redact_pii, wrap_untrusted_document
 from app.usage import record_llm_usage
 from app.utils.citation import (
+    CITATION_CHUNK_CONTENT_LIMIT,
     NO_CITATION_ANSWER,
     CitationValidationError,
+    as_optional_int,
     assert_citation_markers_in_range,
+    citation_page_num,
     enforce_citations,
 )
 
@@ -656,6 +659,11 @@ class SynthesizerAgent:
                 document_title=item.get("document_title", ""),
                 section=item.get("section", ""),
                 content_snippet=item.get("content_snippet", ""),
+                # F20：定位信息与被引原文由 enforce_citations 从 source chunk 补齐
+                page_num=item.get("page_num"),
+                chunk_index=item.get("chunk_index"),
+                document_id=item.get("document_id"),
+                chunk_content=item.get("chunk_content", ""),
             )
             for item in items
         ]
@@ -674,11 +682,18 @@ class SynthesizerAgent:
             idx = num - 1  # 编号从 1 开始
             if 0 <= idx < len(chunks):
                 ch = chunks[idx]
+                metadata = ch.get("metadata") or {}
+                content = ch.get("content", "") or ""
                 citations.append(Citation(
                     chunk_id=ch.get("chunk_id", 0),
                     document_title=ch.get("document_title", ""),
-                    section=ch.get("metadata", {}).get("section", ""),
-                    content_snippet=(ch.get("content", "") or "")[:100],
+                    section=metadata.get("section", ""),
+                    content_snippet=content[:100],
+                    # F20：这里是 LLM 输出不可解析时的兜底出口，同样要带定位信息
+                    page_num=citation_page_num(metadata),
+                    chunk_index=as_optional_int(ch.get("chunk_index")),
+                    document_id=as_optional_int(ch.get("document_id")),
+                    chunk_content=content[:CITATION_CHUNK_CONTENT_LIMIT],
                 ))
         return citations
 

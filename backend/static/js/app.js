@@ -242,11 +242,38 @@
     const title = document.createElement('div');
     title.className = 'cite-title';
     title.textContent = '《' + (c.document_title || '未知来源') + '》' + (c.section ? ' · ' + c.section : '');
+    card.appendChild(title);
+
+    // F20：定位信息（页码 / 片段序号）。旧 localStorage 历史缺字段时整行不渲染。
+    const locParts = [];
+    if (typeof c.page_num === 'number' && isFinite(c.page_num)) locParts.push('第 ' + c.page_num + ' 页');
+    if (typeof c.chunk_index === 'number' && isFinite(c.chunk_index)) locParts.push('片段 #' + c.chunk_index);
+    if (locParts.length) {
+      const loc = document.createElement('div');
+      loc.className = 'cite-loc';
+      loc.textContent = locParts.join(' · ');
+      card.appendChild(loc);
+    }
+
     const snip = document.createElement('div');
     snip.className = 'cite-snippet';
     snip.textContent = c.content_snippet || '';
-    card.appendChild(title);
     card.appendChild(snip);
+
+    // F20：可展开的被引原文，供人工核对（chunk_content 上限 2000 字）。
+    // 全程 textContent 写入，不做任何 HTML 字符串拼接。
+    if (typeof c.chunk_content === 'string' && c.chunk_content) {
+      const details = document.createElement('details');
+      details.className = 'cite-original';
+      const summary = document.createElement('summary');
+      summary.textContent = '查看被引原文';
+      const body = document.createElement('div');
+      body.className = 'cite-original-body';
+      body.textContent = c.chunk_content;
+      details.appendChild(summary);
+      details.appendChild(body);
+      card.appendChild(details);
+    }
     return card;
   }
 

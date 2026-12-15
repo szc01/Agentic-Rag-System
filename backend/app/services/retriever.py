@@ -42,6 +42,8 @@ class RetrievalResult:
     document_id: int = 0
     document_title: str = ""
     metadata: dict = field(default_factory=dict)
+    # F20：片段在文档内的序号（Chunk.chunk_index），用于引用定位
+    chunk_index: int = 0
     # 分数
     bm25_score: float = 0.0
     vector_score: float = 0.0       # 余弦相似度 (0-1)
@@ -805,6 +807,7 @@ class HybridRetriever:
                 document_id=chunk.document_id,
                 document_title=title or filename,
                 metadata=chunk.metadata_ or {},
+                chunk_index=int(getattr(chunk, "chunk_index", 0) or 0),
                 bm25_score=bm25_map.get(chunk_id, 0.0),
                 vector_score=vector_map.get(chunk_id, 0.0),
                 final_score=fused_score,

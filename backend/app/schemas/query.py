@@ -6,11 +6,20 @@ from app.thread_ids import THREAD_ID_PATTERN
 
 
 class CitationItem(BaseModel):
-    """引用来源"""
+    """引用来源
+
+    F20：除卡片摘要（content_snippet，前 100 字）外，再给可定位到原文的坐标
+    （页码 / 片段序号 / 文档 id）与被引原文（chunk_content，上限 2000 字，
+    用于人工核对）。全部带默认值，旧历史数据（localStorage）缺字段也能渲染。
+    """
     chunk_id: int
     document_title: str
     section: str = ""
     content_snippet: str  # 引用的原文片段（前100字）
+    page_num: Optional[int] = None  # PDF 页码（无分页文档为 None）
+    chunk_index: Optional[int] = None  # 片段在文档内的序号（从 0 起）
+    document_id: Optional[int] = None
+    chunk_content: str = ""  # 被引片段原文（≤ 2000 字）
 
 
 class ChatMessage(BaseModel):
