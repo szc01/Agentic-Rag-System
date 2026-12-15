@@ -204,8 +204,13 @@ async def run_startup_recovery() -> dict:
     使用独立会话；空租户过滤（跨租户全量）。调度刻意放在**事务提交之后**，
     避免 worker 在状态还没落库时就去读任务行。
 
-    返回摘要字典；本函数自身不吞异常之外的兜底由调用方（lifespan）负责，
-    但单条报告清理失败不应阻断入库任务恢复，因此内部单独包了一层。
+    **事务失败隔离**：报告清理失败时不只是记日志，还必须 ``rollback()``。
+    SQL 出错后 SQLAlchemy 会话进入「必须回滚」的失效态，不回滚的话紧接着
+    ``recover_ingestion_jobs`` 的 ``db.execute`` 会直接抛
+    ``PendingRollbackError: transaction is rolled back``——入库恢复照样被切断，
+    「报告清理失败不连累入库恢复」就成了一句空话。回滚后再让它跑在干净事务里。
+
+    返回摘要字典；本函数自身不吞异常之外的兜底由调用方（lifespan）负责。
     """
     if not settings.startup_recovery_enabled:
         logger.info("启动恢复已关闭（STARTUP_RECOVERY_ENABLED=false）")
@@ -218,10 +223,18 @@ async def run_startup_recovery() -> dict:
         try:
             report_ids = await fail_stale_generating_reports(db)
         except Exception:
-            # 报告清理失败不能连累入库任务恢复
-            logger.exception("清理僵尸报告失败（继续恢复入库任务）")
+            # 第一步：先留住原始异常（logger.exception 在这里绑定的是它）
+            logger.exception("清理僵尸报告失败（回滚后继续恢复入库任务）")
             report_ids = []
-        # 该函数内部会 commit 一次；报告的改动也在同一个事务里一起提交
+            try:
+                # 第二步：把会话从失效态救回来，否则下面必然 PendingRollbackError
+                await db.rollback()
+            except Exception:
+                # 回滚也失败：会话确实不可用，入库恢复会随之失败。
+                # 单独记一条，不覆盖上面那条真正的失败原因。
+                logger.exception("回滚报告清理事务失败（入库恢复可能随之失败）")
+        # 该函数内部会 commit 一次（正常路径总共只提交一次）；报告的改动
+        # 与入库恢复在同一个事务里一起提交。
         summary = await recover_ingestion_jobs(
             db, tenant_id=None, schedule=pending_jobs.append
         )

@@ -10,6 +10,7 @@
 本文件的用例按「共享恢复函数 → 启动入口 → 后台任务生命周期」三组组织。
 """
 import asyncio
+import logging
 from types import SimpleNamespace
 
 import pytest
@@ -190,6 +191,50 @@ class _SessionFactory:
         return self.session
 
 
+class _PoisonedSession:
+    """模拟 SQLAlchemy 的事务失效语义（R5-1 要钉住的那一层）。
+
+    真实行为：``execute`` 抛出数据库级异常后，会话的 Transaction 进入失效态，
+    在 ``rollback()`` 之前**任何**后续 ``execute`` 都直接抛
+    ``PendingRollbackError: transaction is rolled back`` —— 语句根本到不了数据库。
+    之前用「把 fail_stale_generating_reports 整个替换成抛错」的测试只覆盖了控制流，
+    覆盖不到这一层，所以漏掉了「没 rollback → 入库恢复被连带切断」。
+    """
+
+    def __init__(self, jobs=(), rollback_fails=False):
+        self.jobs = list(jobs)
+        self.rollback_fails = rollback_fails
+        self.rollback_calls = 0
+        self.commits = 0
+        self.poisoned = False
+
+    async def execute(self, stmt):
+        from sqlalchemy.exc import PendingRollbackError
+
+        entity = stmt.column_descriptions[0]["entity"]
+        if entity is Report:
+            self.poisoned = True
+            raise RuntimeError('relation "reports" does not exist')
+        if self.poisoned:
+            raise PendingRollbackError("transaction is rolled back")
+        return _Rows(self.jobs)
+
+    async def rollback(self):
+        self.rollback_calls += 1
+        if self.rollback_fails:
+            raise RuntimeError("rollback failed")
+        self.poisoned = False  # 回滚成功，事务重新可用
+
+    async def commit(self):
+        self.commits += 1
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_):
+        return False
+
+
 class TestRunStartupRecovery:
     @pytest.mark.asyncio
     async def test_recovers_jobs_and_cleans_reports_then_schedules(self, monkeypatch):
@@ -258,6 +303,82 @@ class TestRunStartupRecovery:
         assert summary["recovered"] == [13]
         assert summary["reports"] == []
         assert ran == [13]
+
+
+class TestStartupRecoveryTransactionSafety:
+    """R5-1：报告清理失败后必须回滚，否则会话失效、入库恢复被连带中断。
+
+    区别于此前的 test_report_cleanup_failure_does_not_block_job_recovery：
+    那条把 ``fail_stale_generating_reports`` 整个替换成抛错函数，会话本身仍是
+    健康的，所以即使不 rollback 也能继续跑；本类用 ``_PoisonedSession`` 复刻
+    「SQL 报错后不 rollback 就 PendingRollbackError」这一真实语义。
+    """
+
+    @pytest.mark.asyncio
+    async def test_report_failure_rolls_back_then_recovers_jobs(self, monkeypatch):
+        job = _job(41, status="running", attempts=1)
+        db = _PoisonedSession([job])
+        monkeypatch.setattr(jr, "AsyncSessionLocal", _SessionFactory(db))
+        monkeypatch.setattr(settings, "startup_recovery_enabled", True)
+
+        ran: list[int] = []
+
+        async def fake_run(job_id):
+            ran.append(job_id)
+
+        monkeypatch.setattr(jr, "run_ingestion_job", fake_run)
+
+        summary = await jr.run_startup_recovery()  # 不得抛出
+        for _ in range(3):
+            await asyncio.sleep(0)
+
+        assert db.rollback_calls == 1, "报告清理失败后必须先回滚，否则会话保持失效"
+        assert summary == {
+            "enabled": True, "recovered": [41], "failed": [], "reports": [],
+        }, "报告清理失败不能连累入库恢复"
+        assert job.status == "queued"
+        assert ran == [41], "恢复的任务必须真正被调度"
+        assert db.commits == 1, "正常路径仍然只提交一次"
+
+    @pytest.mark.asyncio
+    async def test_healthy_path_does_not_roll_back(self, monkeypatch):
+        """没有异常时不应该多回滚一次（回滚会丢掉报告清理的改动）。"""
+        job = _job(42, status="running", attempts=0)
+        report = _report(5, "generating")
+        db = _Session([job], reports=[report])
+        monkeypatch.setattr(jr, "AsyncSessionLocal", _SessionFactory(db))
+        monkeypatch.setattr(settings, "startup_recovery_enabled", True)
+
+        async def fake_run(_job_id):
+            return None
+
+        monkeypatch.setattr(jr, "run_ingestion_job", fake_run)
+
+        summary = await jr.run_startup_recovery()
+        for _ in range(3):
+            await asyncio.sleep(0)
+
+        assert summary["reports"] == [5]
+        assert report.status == "failed"
+        assert db.rollbacks == 0
+        assert db.commits == 1
+
+    @pytest.mark.asyncio
+    async def test_rollback_failure_keeps_both_errors_visible(self, monkeypatch, caplog):
+        """回滚本身失败：单独记一条，且不能盖掉「清理僵尸报告失败」那条原始异常。"""
+        db = _PoisonedSession([], rollback_fails=True)
+        monkeypatch.setattr(jr, "AsyncSessionLocal", _SessionFactory(db))
+        monkeypatch.setattr(settings, "startup_recovery_enabled", True)
+        caplog.set_level(logging.ERROR, logger="app.services.job_recovery")
+
+        with pytest.raises(Exception):
+            # 会话确实救不回来时入库恢复必然失败，异常上抛给 lifespan 兜底
+            await jr.run_startup_recovery()
+
+        assert db.rollback_calls == 1
+        assert "清理僵尸报告失败" in caplog.text, "原始失败原因必须留在日志里"
+        assert "回滚报告清理事务失败" in caplog.text
+        assert "relation \"reports\" does not exist" in caplog.text
 
 
 # ── 3. lifespan 接线与后台任务生命周期 ────────────────
