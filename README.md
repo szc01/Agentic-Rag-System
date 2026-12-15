@@ -420,7 +420,14 @@ Critic 摘要展示条数同样来自配置 `CRITIC_MAX_CHUNKS`（默认 20）�
 - 上传只负责落盘、内容指纹和持久化任务，模型推理在后台执行；
 - 任务记录 `attempts/max_attempts/error`，失败指数退避，达到上限后文档标记 `error`；
 - 解析和向量化成功后才替换旧分片，避免新版本失败时破坏旧版本；
-- 同一内容重复上传复用已有文档，替换接口递增版本号。
+- 同一内容重复上传复用已有文档，替换接口递增版本号；
+- **重启恢复（F15）**：lifespan 启动时自动收敛卡死状态（`STARTUP_RECOVERY_ENABLED=true` 默认开）：
+  - `queued`/`running` 且还有重试额度 → 重新排队并调度，状态回 `queued`；
+  - `queued`/`running` 但 `attempts >= max_attempts`（僵尸任务）→ `failed` + 「任务中断且已达最大重试次数」，对应文档不是 `ready` 时置 `error`（**不会**把已 ready 的文档打回 error）；
+  - `status=generating` 的报告 → `failed` + 「服务重启，后台生成任务已中断」+ `completed_at`，`ready`/`failed` 不动；
+  - 恢复失败只记日志，不阻塞启动；手动接口 `POST /api/admin/ingestion_jobs/recover` 与启动恢复共用 `app/services/job_recovery.py` 同一份实现；
+  - 启动恢复派生的后台任务由 `asyncio.create_task` + 强引用集合管理，关闭阶段（`engine.dispose()` 之前）统一取消回收——被取消的任务停在 `running`，下次启动会再次恢复；
+  - **单进程语义**：没有分布式锁，多 worker 各自启动都会执行一次恢复，同一任务可能被重复调度（`attempts` 上限保证不会无限重跑）。需要严格单次执行时应关闭开关并单独跑恢复，或引入数据库锁的 leader 选举（不在本轮范围）。
 
 ### 日志、指标与告警
 

@@ -61,7 +61,7 @@ MCPAuthMiddleware = None
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """应用生命周期：建表 + 种子管理员 + MCP session manager 初始化，关闭时释放。"""
+    """应用生命周期：建表 + 种子管理员 + 后台任务恢复 + MCP session manager 初始化，关闭时释放。"""
     configure_logging()
     await ensure_schema()
 
@@ -72,6 +72,19 @@ async def lifespan(app: FastAPI):
         validate_security_settings()
         async with AsyncSessionLocal() as session:
             await ensure_admin_user(session)
+
+    # F15：进程被杀后，后台入库任务与报告会永远停在 queued/running/generating。
+    # 启动时收敛它们（僵尸任务 → failed，可恢复任务 → 重新排队并调度）。
+    # 恢复失败只记日志，不阻塞启动——否则一次脏数据就能让服务起不来。
+    if settings.startup_recovery_enabled:
+        try:
+            from app.services.job_recovery import run_startup_recovery
+
+            await run_startup_recovery()
+        except Exception:
+            logger.exception("启动恢复失败（不阻塞启动）")
+    else:
+        logger.info("启动恢复已关闭（STARTUP_RECOVERY_ENABLED=false）")
 
     # MCP 子应用是 Starlette mount，框架不会自动执行其 lifespan；
     # 这里手动进入（内部会初始化 session manager 的 task group，否则请求报
@@ -84,7 +97,15 @@ async def lifespan(app: FastAPI):
     else:
         yield
 
-    # 关闭：释放引擎
+    # 关闭：先取消启动恢复派生的后台任务（不等它们跑完，否则一次长入库会堵死退出），
+    # 再释放引擎。被取消的任务停在 running，下次启动会按同一套规则再次恢复。
+    try:
+        from app.services.job_recovery import cancel_background_tasks
+
+        await cancel_background_tasks()
+    except Exception:
+        logger.exception("回收启动恢复后台任务失败")
+
     await engine.dispose()
 
 

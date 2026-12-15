@@ -111,4 +111,7 @@ def fresh_app(monkeypatch):
 
     monkeypatch.setattr(app_pkg, "ensure_schema", _noop_ensure_schema)
     monkeypatch.setattr(app_pkg.settings, "auth_enabled", False)
+    # F15：默认关闭启动恢复——否则每条走 lifespan 的用例都会尝试连真实数据库。
+    # 需要验证启动恢复本身的用例（tests/test_job_recovery.py）自行把它改回 True。
+    monkeypatch.setattr(app_pkg.settings, "startup_recovery_enabled", False)
     return app_pkg.create_app()

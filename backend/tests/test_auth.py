@@ -769,14 +769,21 @@ class _RowsResult:
 class _RecordingSession:
     """记录 execute 收到的语句，用于断言租户过滤真的拼进了 SQL。"""
 
-    def __init__(self, rows=None):
+    def __init__(self, rows=None, documents=None):
         self.statements: list = []
         self._rows = rows or []
         self.commits = 0
+        # F15：僵尸任务收敛时会 db.get(Document, ...) 修文档状态
+        self.documents = documents or {}
+        self.gets: list = []
 
     async def execute(self, stmt):
         self.statements.append(stmt)
         return _RowsResult(self._rows)
+
+    async def get(self, _model, pk):
+        self.gets.append(pk)
+        return self.documents.get(pk)
 
     async def commit(self):
         self.commits += 1
@@ -871,3 +878,27 @@ class TestRecoverIngestionJobsTenantBoundary:
 
         sql, _ = _compiled(db.statements[0])
         assert "documents.tenant_id" not in sql, f"演示模式不应被租户过滤：{sql}"
+
+    @pytest.mark.asyncio
+    async def test_zombie_job_is_failed_instead_of_recovered(self, monkeypatch):
+        """F15：尝试次数耗尽的僵尸任务此前被 `attempts < max_attempts` 静默跳过、
+        永远卡在 running；现在必须收敛为 failed 且不出现在 job_ids 里。"""
+        from fastapi import BackgroundTasks
+
+        from app.api import admin as admin_mod
+
+        monkeypatch.setattr(settings, "auth_enabled", False)
+        zombie = SimpleNamespace(
+            id=8, status="running", attempts=3, max_attempts=3, document_id=42, error=None
+        )
+        document = SimpleNamespace(id=42, status="parsing")
+        db = _RecordingSession([zombie], documents={42: document})
+
+        result = await admin_mod.recover_ingestion_jobs(BackgroundTasks(), None, db, None)
+
+        assert result == {"recovered": 0, "job_ids": []}
+        assert zombie.status == "failed"
+        assert "最大重试次数" in zombie.error
+        assert document.status == "error"
+        assert db.gets == [42]
+        assert db.commits == 1

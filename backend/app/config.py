@@ -154,6 +154,11 @@ class Settings(BaseSettings):
     agentic_max_context_chars: int = 12000  # 累计 len(content) 的字符预算
     critic_max_chunks: int = 20             # Critic 摘要里最多展示多少条
 
+    # === 后台任务恢复（F15）===
+    # 启动时（lifespan）收敛进程被杀后卡住的 queued/running 入库任务与
+    # generating 报告。默认开；本地跑测试/多实例试验可关掉。
+    startup_recovery_enabled: bool = True
+
     # === 日志 / 监控 ===
     log_level: str = "INFO"
     log_format: str = "json"  # json / text

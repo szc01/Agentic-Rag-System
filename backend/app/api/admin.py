@@ -12,6 +12,7 @@
   就等于让 A 租户重启恢复时把 B 租户的任务一起重跑。
 """
 from datetime import datetime, timezone
+import logging
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
 from sqlalchemy import select
@@ -19,13 +20,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.access import DEFAULT_TENANT_ID
 from app.database import get_db
-from app.models.document import Document
 from app.models.user import User
 from app.security import get_current_user, require_superadmin, SUPERADMIN_ROLE
 from app.services.retriever import retriever
 from app.services.bm25_persistence import load_snapshot, SCHEMA_VERSION
-from app.models.ingestion_job import IngestionJob
+from app.services import job_recovery
 from app.services.ingestion_jobs import run_ingestion_job
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
@@ -48,34 +50,40 @@ async def recover_ingestion_jobs(
       · superadmin：可全量，也可用 tenant_id 收窄到某个租户；
       · 租户管理员（admin）：强制限制在 `user.tenant_id`，指定其他租户直接 403。
     路由级已挂 require_admin，analyst 到不了这里。
-    """
-    stmt = (
-        select(IngestionJob)
-        .join(Document, Document.id == IngestionJob.document_id)
-        .where(
-            IngestionJob.status.in_(("queued", "running")),
-            IngestionJob.attempts < IngestionJob.max_attempts,
-        )
-    )
 
+    F15：恢复逻辑下沉到 `app.services.job_recovery`（与启动恢复共用一套）。
+    除了原先「attempts < max_attempts 的重新排队」，现在还负责把
+    「尝试次数已耗尽但仍卡在 queued/running」的僵尸任务收敛为 failed——
+    响应结构保持不变（僵尸任务不出现在 job_ids 里，符合「没有被重新调度」的语义）。
+    """
+    # 先做角色/租户判定（其他租户直接 403，且不能先发一次全库查询）
+    tenant_filter: str | None = None
     if user is not None:
         if user.role == SUPERADMIN_ROLE:
-            if tenant_id:
-                stmt = stmt.where(Document.tenant_id == tenant_id)
+            tenant_filter = tenant_id or None
         else:
             own_tenant = user.tenant_id or DEFAULT_TENANT_ID
             if tenant_id and tenant_id != own_tenant:
                 raise HTTPException(
                     status_code=403, detail="无权恢复其他租户的入库任务"
                 )
-            stmt = stmt.where(Document.tenant_id == own_tenant)
+            tenant_filter = own_tenant
 
-    rows = (await db.execute(stmt)).scalars().all()
-    for job in rows:
-        job.status = "queued"
-        background_tasks.add_task(run_ingestion_job, job.id)
-    await db.commit()
-    return {"recovered": len(rows), "job_ids": [job.id for job in rows]}
+    def _schedule(job_id: int) -> None:
+        # 延迟取模块属性：测试 patch 的是 admin_mod.run_ingestion_job
+        background_tasks.add_task(run_ingestion_job, job_id)
+
+    summary = await job_recovery.recover_ingestion_jobs(
+        db, tenant_id=tenant_filter, schedule=_schedule
+    )
+
+    if summary["failed"]:
+        logger.warning(
+            "恢复入库任务时收敛僵尸任务 %s 条：%s",
+            len(summary["failed"]), summary["failed"],
+        )
+
+    return {"recovered": len(summary["recovered"]), "job_ids": summary["recovered"]}
 
 
 @router.get("/bm25_status", dependencies=[Depends(require_superadmin)])
