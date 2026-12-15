@@ -123,10 +123,26 @@ class EmbeddingService:
 
         查询侧按模型要求加指令前缀；写入侧（embed_texts）保持不加，两边一致地
         遵守 BGE 的「query 带前缀、passage 不带」约定。
+
+        F24：结果走 Redis 缓存（key 含 model + query_prefix + query，TTL 可配）。
+        缓存不可用/值损坏时完全等价于无缓存，不影响检索。
         """
+        from app.services.embedding_cache import query_embedding_cache
+
+        key = query_embedding_cache.make_key(
+            self.model_name, self.query_prefix or "", query
+        )
+        cached = query_embedding_cache.get(key)
+        # 维度不符按 miss 处理：换模型后残留的旧值不能直接喂给 pgvector
+        if cached is not None and len(cached) == self.expected_dimension:
+            return cached
+
         text = f"{self.query_prefix}{query}" if self.query_prefix else query
         results = self.embed_texts([text])
-        return results[0] if results else []
+        vector = results[0] if results else []
+        if vector:
+            query_embedding_cache.set(key, vector)
+        return vector
 
     @property
     def dimension(self) -> int:

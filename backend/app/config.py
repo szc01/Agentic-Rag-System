@@ -86,6 +86,14 @@ class Settings(BaseSettings):
     query_rewrite_enabled: bool = False  # LLM 查询改写（多查询召回合并）
     hyde_enabled: bool = False  # HyDE 假设文档向量
 
+    # === 查询向量缓存（F24）===
+    # 只缓存 EmbeddingService.embed_query（单条查询）的结果；embed_texts（文档入库）
+    # 不缓存。key 含 model + query_prefix + query 的 SHA-256，换模型/改前缀不会串缓存。
+    # Redis 不可用时自动回退本地模型：首次失败后冷却 30 秒（常量见
+    # services/embedding_cache.py），不会阻塞检索、也不会拖慢无 Redis 的测试。
+    embedding_cache_enabled: bool = True
+    embedding_cache_ttl_seconds: int = 3600
+
     # === JWT（开发期占位符，生产前必须改）===
     jwt_secret: str = "dev-placeholder-secret-change-before-production"
     jwt_algorithm: str = "HS256"

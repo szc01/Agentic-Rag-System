@@ -508,7 +508,8 @@ class HybridRetriever:
             self.reranker_enabled if rerank_override is None else rerank_override
         )
 
-        # 查询增强（rewrite / hyde）：在进入单次检索前按开关分派
+        # 查询增强（rewrite / hyde）：在进入单次检索前按开关分派。
+        # 两者可叠加：rewrite 变体各自召回，原始 query 的向量检索用 HyDE 向量。
         use_rewrite, use_hyde = self._resolve_enhance(enhance)
         if use_rewrite:
             return await self._search_with_rewrite(
@@ -519,6 +520,7 @@ class HybridRetriever:
                 mode,
                 access_scope=access_scope,
                 reranker_enabled=use_reranker,
+                use_hyde=use_hyde,
             )
         if use_hyde:
             hypo_emb = await self._hyde_embedding(query)
@@ -597,6 +599,7 @@ class HybridRetriever:
         mode: str,
         access_scope=None,
         reranker_enabled: bool | None = None,
+        use_hyde: bool = False,
     ) -> list[RetrievalResult]:
         """查询改写：原始 query + LLM 改写变体分别召回（无精排），RRF 合并候选后统一精排。
 
@@ -604,7 +607,11 @@ class HybridRetriever:
         只对合并候选做一次 Reranker 精排——既避免对每个变体重复精排，又让精排在更大的
         合并候选集上工作（两段式召回→精排）。
 
-        子查询召回要「跳过精排」时通过 ``rerank=False`` 传给 ``hybrid_search``；
+        F24：``use_hyde=True`` 时，原始 query 这一路的**向量**改用 HyDE 假设文档向量，
+        BM25 仍用原始 query 文本；改写变体各自用自己的文本向量。HyDE 只调用一次，
+        失败/返回空则回退传入的 ``query_embedding``，rewrite 仍照常生效。
+
+        子查询召回要「跳过精排」时通过 ``rerank_override=False`` 传给 ``hybrid_search``；
         这里不改写 ``self.reranker_enabled``——它是进程级单例字段，来回赋值会让并发
         请求读到「被别人临时关掉精排」的状态，且 ``finally`` 恢复值也可能被覆盖。
         """
@@ -615,11 +622,18 @@ class HybridRetriever:
         use_reranker = self.reranker_enabled if reranker_enabled is None else reranker_enabled
         candidate_k = max(k, self.rerank_candidates) if use_reranker else k
 
+        # F24：HyDE 只算一次，只影响「原始 query」的向量检索；BM25 文本保持原样
+        original_embedding = query_embedding
+        if use_hyde:
+            hypo_emb = await self._hyde_embedding(query)
+            if hypo_emb:
+                original_embedding = hypo_emb
+
         result_lists: list[list[RetrievalResult]] = []
         result_lists.append(
             await self.hybrid_search(
                 query,
-                query_embedding,
+                original_embedding,
                 db,
                 top_k=candidate_k,
                 mode=mode,
@@ -679,10 +693,17 @@ class HybridRetriever:
         from app.services.query_enhance import query_enhancer
         from app.services.embedding import embedding_service
 
-        hypo = await query_enhancer.hyde(query)
-        if not hypo:
+        try:
+            hypo = await query_enhancer.hyde(query)
+            if not hypo:
+                return None
+            return await asyncio.to_thread(embedding_service.embed_query, hypo)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            # HyDE 是增强项：生成/向量化失败不能让整次检索失败
+            logger.warning(f"HyDE 向量化失败，回退原始 query 向量: {e!r}")
             return None
-        return await asyncio.to_thread(embedding_service.embed_query, hypo)
 
     def _bm25_search(
         self,
