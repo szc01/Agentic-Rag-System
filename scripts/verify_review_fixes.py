@@ -377,7 +377,7 @@ check(
 )
 
 print("\n=== 第二轮残留：Markdown 链接协议白名单（node 驱动 md.js）===")
-node = shutil.which("node") or r"C:\Users\27809\.workbuddy\binaries\node\versions\22.22.2-3\node.exe"
+node = shutil.which("node") or os.environ.get("NODE_BINARY", "")
 md_js = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                      "backend", "static", "js", "md.js")
 if not os.path.exists(node) or not os.path.exists(md_js):

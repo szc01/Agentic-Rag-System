@@ -166,7 +166,9 @@ class Settings(BaseSettings):
     metrics_token: str = ""
 
     # === 报告 PDF 导出（Chrome headless 渲染，不用 weasyprint）===
-    chrome_path: str = r"C:\Users\27809\AppData\Local\Google\Chrome\Application\chrome.exe"
+    # 留空 = 启动导出时自动探测系统 Chrome/Chromium/Edge（见 report._resolve_chrome_path）。
+    # 显式配置时必须是真实存在的可执行文件，不做静默降级。
+    chrome_path: str = ""
 
     model_config = SettingsConfigDict(
         # 动态选择 .env 路径：backend/ 下找 → 根目录找

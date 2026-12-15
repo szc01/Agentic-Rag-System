@@ -238,6 +238,12 @@ LLM 上下文成本同步上升。当前保留 500 字符作为精度、上下�
 - 冲突或落盘失败都不抛异常、不阻断入库业务，只记日志，由管理员重建兜底。
 - **边界**：CAS 只防「静默覆盖快照」；各进程的内存索引仍是各自独立的一份，水平扩展需要外部检索引擎，或 leader/重建机制。
 
+#### 报告 PDF 导出：路径探测、headless 隔离与 HTML 净化（F17）
+
+- **不再内置个人路径**：`CHROME_PATH` 默认空。留空时 `report._resolve_chrome_path()` 先按 PATH 探测 `chromium / chromium-browser / google-chrome / google-chrome-stable / chrome / msedge`，再试平台常见安装位置（Windows `PROGRAMFILES` / `PROGRAMFILES(X86)` / `LOCALAPPDATA` 下的 Chrome / Edge / Chromium，macOS `/Applications/...`，Linux `/usr/bin/*`、`/opt/google/chrome`、`/snap/bin/chromium`）。显式配置了 `CHROME_PATH` 就必须是真实存在的文件，否则直接报错，**不会静默换浏览器**；全都找不到时报错并提示如何配置。容器内沿用 `CHROME_PATH=/usr/bin/chromium`。
+- **headless 隔离**：每次导出使用 `tempfile.mkdtemp(prefix="rag-chrome-")` 建立独立工作目录，HTML、PDF、`--user-data-dir` 的 profile 都在其中；命令行固定带 `--no-sandbox`、`--disable-dev-shm-usage`，保留 `timeout=60`。`--no-sandbox` 的前提是只渲染本服务生成、且已净化的本地 HTML，不接受用户上传 HTML。无论成功、Chrome 非零退出、超时还是输出不是 PDF，`finally` 都整目录清理。
+- **正文白名单净化**：`_markdown_to_html` 在拼装最终文档前，用标准库 `HTMLParser` 对渲染结果做白名单净化——`script / style / iframe / object / embed / form / input / button / textarea / select / link / meta / base / svg / math` 等连同内容一并丢弃；删除全部 `on*` 事件属性与 `srcdoc` 等危险属性；`href` / `src` 只放行 `http:` / `https:` / `mailto:` / `#片段` 与相对路径，`javascript:` / `data:` / `vbscript:` / `file:` 一律剥掉。标题、段落、强调、代码块（含 codehilite 的 `span/div` 与 `class`）、表格、列表、引用、链接、水平线等正常结构保持不变；本模块自己的 `<style>` 在净化范围之外。
+
 ---
 
 ## 评测结果

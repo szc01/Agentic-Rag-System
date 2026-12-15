@@ -2,9 +2,14 @@
 import asyncio
 import logging
 import os
+import re
+import shutil
 import subprocess
+import sys
 import tempfile
 from datetime import datetime
+from html import escape as _escape_html
+from html.parser import HTMLParser
 
 import markdown as md_lib
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
@@ -68,12 +73,146 @@ a { color: #0969da; text-decoration: none; }
 """
 
 
+# ── HTML 白名单净化（报告正文来自 LLM，不能直接交给浏览器）───────────
+#
+# 只保留 Markdown 渲染会产出的结构标签；危险元素连同其内容一起丢弃，
+# 属性按白名单过滤，URL 只允许 http/https/mailto/# 与相对路径。
+# 用 HTMLParser 解析而不是正则替换标签，避免 <scr<script>ipt> 之类的绕过。
+
+_ALLOWED_TAGS = frozenset({
+    "a", "abbr", "b", "blockquote", "br", "caption", "code", "dd", "del", "div", "dl",
+    "dt", "em", "h1", "h2", "h3", "h4", "h5", "h6", "hr", "i", "img", "ins", "kbd", "li",
+    "ol", "p", "pre", "s", "samp", "small", "span", "strong", "sub", "sup", "table",
+    "tbody", "td", "tfoot", "th", "thead", "tr", "tt", "u", "ul", "var",
+})
+
+# 连同内容一起丢弃（markdown 不会产出这些标签）
+_DROP_WITH_CONTENT = frozenset({
+    "applet", "base", "button", "embed", "form", "frame", "frameset", "iframe", "input",
+    "link", "math", "meta", "noscript", "object", "script", "select", "style", "svg",
+    "template", "textarea",
+})
+
+_COMMON_ATTRS = frozenset({"class", "id", "title", "align", "colspan", "rowspan"})
+_TAG_ATTRS = {
+    "a": frozenset({"href", "name"}),
+    "img": frozenset({"src", "alt", "width", "height"}),
+}
+# 即使出现在白名单标签上也一律删除的属性
+_BLOCKED_ATTRS = frozenset({
+    "srcdoc", "srcset", "formaction", "action", "background", "poster", "dynsrc",
+    "lowsrc", "ping", "style",
+})
+_SAFE_URL_SCHEMES = frozenset({"http", "https", "mailto"})
+_URL_SCHEME_RE = re.compile(r"^([a-zA-Z][a-zA-Z0-9+.\-]*):")
+
+
+def _is_safe_url(value) -> bool:
+    """URL 属性白名单：http/https/mailto/#fragment/相对路径，其余一律拒绝。"""
+    raw = "" if value is None else str(value)
+    # 去掉不可打印字符与所有空白，防 "java\tscript:" / "java script:" 绕过
+    cleaned = "".join(ch for ch in raw if ch.isprintable())
+    probe = "".join(cleaned.split())
+    if not probe:
+        return False
+    if probe.startswith("#"):
+        return True
+    match = _URL_SCHEME_RE.match(probe)
+    if match is None:
+        # 相对路径，或协议相对 URL（//host/path，浏览器按当前协议处理）
+        return True
+    return match.group(1).lower() in _SAFE_URL_SCHEMES
+
+
+def _filter_attrs(tag: str, attrs) -> list[tuple[str, str]]:
+    allowed = _COMMON_ATTRS | _TAG_ATTRS.get(tag, frozenset())
+    kept: list[tuple[str, str]] = []
+    for name, value in attrs:
+        lname = (name or "").lower()
+        if not lname or lname.startswith("on") or lname in _BLOCKED_ATTRS:
+            continue
+        if lname not in allowed:
+            continue
+        if lname in {"href", "src"} and not _is_safe_url(value):
+            continue
+        kept.append((lname, "" if value is None else str(value)))
+    return kept
+
+
+class _Sanitizer(HTMLParser):
+    """白名单 HTML 重建器：不在白名单的标签被剥掉，危险元素整块丢弃。"""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=False)
+        self.parts: list[str] = []
+        self._drop_stack: list[str] = []
+
+    @property
+    def suppressed(self) -> bool:
+        return bool(self._drop_stack)
+
+    def _render(self, tag: str, attrs, closing: bool = False) -> str:
+        rendered = "".join(
+            f' {name}="{_escape_html(value, quote=True)}"'
+            for name, value in _filter_attrs(tag, attrs)
+        )
+        return f"<{tag}{rendered}>" if not closing else f"</{tag}>"
+
+    def handle_starttag(self, tag, attrs):
+        tag = tag.lower()
+        if tag in _DROP_WITH_CONTENT:
+            self._drop_stack.append(tag)
+            return
+        if self.suppressed or tag not in _ALLOWED_TAGS:
+            return
+        self.parts.append(self._render(tag, attrs))
+
+    def handle_startendtag(self, tag, attrs):
+        tag = tag.lower()
+        if tag in _DROP_WITH_CONTENT or self.suppressed or tag not in _ALLOWED_TAGS:
+            return
+        self.parts.append(self._render(tag, attrs))
+
+    def handle_endtag(self, tag):
+        tag = tag.lower()
+        if tag in _DROP_WITH_CONTENT:
+            if tag in self._drop_stack:
+                while self._drop_stack and self._drop_stack.pop() != tag:
+                    pass
+            return
+        if self.suppressed or tag not in _ALLOWED_TAGS:
+            return
+        self.parts.append(f"</{tag}>")
+
+    def handle_data(self, data):
+        if not self.suppressed:
+            self.parts.append(_escape_html(data, quote=False))
+
+    def handle_entityref(self, name):
+        if not self.suppressed:
+            self.parts.append(f"&{name};")
+
+    def handle_charref(self, name):
+        if not self.suppressed:
+            self.parts.append(f"&#{name};")
+
+
+def _sanitize_html_fragment(raw: str) -> str:
+    """对渲染出的 HTML 片段做白名单净化，返回可安全内联的片段。"""
+    parser = _Sanitizer()
+    parser.feed(raw or "")
+    parser.close()
+    return "".join(parser.parts)
+
+
 def _markdown_to_html(md: str) -> str:
-    """把 Markdown 报告渲染为内联 CSS 的完整 HTML 文档。"""
+    """把 Markdown 报告渲染为内联 CSS 的完整 HTML 文档（正文先经白名单净化）。"""
     body = md_lib.markdown(
         md,
         extensions=["tables", "fenced_code", "sane_lists", "nl2br", "codehilite"],
     )
+    # 只净化正文片段；下方 <style> 由本模块固定生成，不经过净化器
+    body = _sanitize_html_fragment(body)
     return (
         "<!DOCTYPE html>\n"
         '<html lang="zh-CN">\n<head>\n<meta charset="utf-8">\n'
@@ -84,36 +223,124 @@ def _markdown_to_html(md: str) -> str:
     )
 
 
+_CHROME_EXECUTABLE_NAMES = (
+    "chromium",
+    "chromium-browser",
+    "google-chrome",
+    "google-chrome-stable",
+    "chrome",
+    "msedge",
+)
+
+
+def _platform_chrome_candidates() -> list[str]:
+    """平台常见安装位置（PROGRAMFILES / LOCALAPPDATA / Applications / 发行版路径）。"""
+    candidates: list[str] = []
+    if os.name == "nt":
+        roots = [
+            os.environ.get("PROGRAMFILES"),
+            os.environ.get("PROGRAMFILES(X86)"),
+            os.environ.get("LOCALAPPDATA"),
+        ]
+        relatives = (
+            os.path.join("Google", "Chrome", "Application", "chrome.exe"),
+            os.path.join("Microsoft", "Edge", "Application", "msedge.exe"),
+            os.path.join("Chromium", "Application", "chrome.exe"),
+        )
+        for root in roots:
+            if not root:
+                continue
+            candidates.extend(os.path.join(root, rel) for rel in relatives)
+    elif sys.platform == "darwin":
+        candidates.extend([
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Chromium.app/Contents/MacOS/Chromium",
+            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+        ])
+    else:
+        candidates.extend([
+            "/usr/bin/chromium",
+            "/usr/bin/chromium-browser",
+            "/usr/bin/google-chrome",
+            "/usr/bin/google-chrome-stable",
+            "/opt/google/chrome/chrome",
+            "/snap/bin/chromium",
+            "/usr/bin/microsoft-edge",
+        ])
+    return candidates
+
+
+def _resolve_chrome_path() -> str:
+    """解析 Chrome/Chromium 可执行文件路径。
+
+    CHROME_PATH 非空时只认该路径（不存在直接报错，不静默换浏览器）；
+    留空时按 PATH 命令名 → 平台常见安装位置顺序探测。
+    """
+    configured = (settings.chrome_path or "").strip()
+    if configured:
+        if not os.path.isfile(configured):
+            raise RuntimeError(
+                f"CHROME_PATH 指向的文件不存在：{configured}。"
+                "请修正配置，或留空以自动探测系统 Chrome/Chromium/Edge"
+            )
+        return configured
+
+    for name in _CHROME_EXECUTABLE_NAMES:
+        found = shutil.which(name)
+        if found and os.path.isfile(found):
+            return found
+
+    for candidate in _platform_chrome_candidates():
+        if os.path.isfile(candidate):
+            return candidate
+
+    raise RuntimeError(
+        "未找到 Chrome/Chromium，无法导出 PDF。请设置环境变量 CHROME_PATH"
+        "（容器内通常是 /usr/bin/chromium），或安装 Chrome/Chromium 后重试"
+    )
+
+
+def _chrome_pdf_command(
+    chrome: str, html_path: str, pdf_path: str, profile_dir: str
+) -> list[str]:
+    """Chrome headless 打印命令（隔离参数见各条注释）。"""
+    return [
+        chrome,
+        "--headless=new",
+        "--disable-gpu",
+        # 只渲染本服务自己生成、且已白名单净化的本地 HTML，不接受用户上传 HTML，
+        # 因此这里关闭沙箱是可接受的；容器内以 root 运行时没有它 Chrome 直接起不来。
+        "--no-sandbox",
+        # 容器 /dev/shm 默认 64MB，共享内存不足会让 Chrome 渲染进程崩溃
+        "--disable-dev-shm-usage",
+        # 每次导出一个独立 profile，避免并发导出共享配置互相污染
+        f"--user-data-dir={profile_dir}",
+        f"--print-to-pdf={pdf_path}",
+        "--no-pdf-header-footer",
+        html_path,
+    ]
+
+
 def _md_to_pdf_sync(md: str) -> bytes:
     """同步执行 markdown → PDF（Chrome headless），返回 PDF bytes。"""
     if not md or not md.strip():
         raise ValueError("报告内容为空，无法导出 PDF")
 
-    chrome = settings.chrome_path
-    if not os.path.isfile(chrome):
-        raise RuntimeError(f"未找到 Chrome 可执行文件：{chrome}，请在 .env 配置 CHROME_PATH")
-
+    chrome = _resolve_chrome_path()
     html_doc = _markdown_to_html(md)
-    html_path = None
-    pdf_path = None
+
+    # 单次导出独占一个临时目录：HTML、PDF、Chrome profile 都在里面，finally 一把清干净
+    workdir = tempfile.mkdtemp(prefix="rag-chrome-")
+    html_path = os.path.join(workdir, "report.html")
+    pdf_path = os.path.join(workdir, "report.pdf")
+    profile_dir = os.path.join(workdir, "profile")
     try:
-        # Windows 下先关闭文件句柄再交给 Chrome 读取
-        with tempfile.NamedTemporaryFile(
-            "w", suffix=".html", encoding="utf-8", delete=False
-        ) as f:
+        os.makedirs(profile_dir, exist_ok=True)
+        with open(html_path, "w", encoding="utf-8") as f:
             f.write(html_doc)
-            html_path = f.name
-        pdf_path = html_path + ".pdf"
 
         proc = subprocess.run(
-            [
-                chrome,
-                "--headless=new",
-                "--disable-gpu",
-                f"--print-to-pdf={pdf_path}",
-                "--no-pdf-header-footer",
-                html_path,
-            ],
+            _chrome_pdf_command(chrome, html_path, pdf_path, profile_dir),
             capture_output=True,
             timeout=60,
         )
@@ -128,12 +355,7 @@ def _md_to_pdf_sync(md: str) -> bytes:
             raise RuntimeError("Chrome 输出不是合法 PDF（文件头不是 %PDF-）")
         return pdf_bytes
     finally:
-        for p in (html_path, pdf_path):
-            if p:
-                try:
-                    os.remove(p)
-                except OSError:
-                    pass
+        shutil.rmtree(workdir, ignore_errors=True)
 
 
 async def markdown_to_pdf(md: str) -> bytes:
