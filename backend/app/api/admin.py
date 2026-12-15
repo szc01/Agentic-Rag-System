@@ -13,13 +13,30 @@
 """
 import logging
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Path, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.access import DEFAULT_TENANT_ID
 from app.database import get_db
 from app.models.user import User
-from app.security import get_current_user, require_superadmin, SUPERADMIN_ROLE
+from app.schemas.user_management import (
+    ResetPasswordRequest,
+    TENANT_PATTERN,
+    USERNAME_PATTERN,
+    Role,
+    TenantSummary,
+    UserAdminOut,
+    UserCreateRequest,
+    UserListResponse,
+    UserUpdateRequest,
+)
+from app.security import (
+    get_current_user,
+    require_authenticated_admin,
+    require_superadmin,
+    SUPERADMIN_ROLE,
+)
+from app.services import user_management
 from app.services.retriever import retriever
 from app.services.bm25_persistence import load_snapshot, SCHEMA_VERSION
 from app.services import job_recovery
@@ -28,6 +45,91 @@ from app.services.ingestion_jobs import run_ingestion_job
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
+
+
+# ── 用户 / 租户管理（F28）──────────────────────────────────
+# 注意：这些接口不能沿用 require_admin 的“auth 关闭即放行”语义，
+# 每个入口都用 require_authenticated_admin 显式拒绝匿名管理。
+
+@router.get("/users", response_model=UserListResponse, summary="列出用户")
+async def list_users(
+    tenant_id: str | None = Query(default=None, pattern=TENANT_PATTERN),
+    role: Role | None = Query(default=None),
+    is_active: bool | None = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0, le=100_000),
+    actor: User = Depends(require_authenticated_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    total, items = await user_management.list_users(
+        db,
+        actor,
+        tenant_id=tenant_id,
+        role=role,
+        is_active=is_active,
+        limit=limit,
+        offset=offset,
+    )
+    return UserListResponse(
+        total=total,
+        items=[UserAdminOut.model_validate(item) for item in items],
+    )
+
+
+@router.post(
+    "/users",
+    response_model=UserAdminOut,
+    status_code=201,
+    summary="创建用户",
+)
+async def create_user(
+    payload: UserCreateRequest,
+    actor: User = Depends(require_authenticated_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    user = await user_management.create_user(db, actor, payload)
+    return UserAdminOut.model_validate(user)
+
+
+@router.patch(
+    "/users/{username}",
+    response_model=UserAdminOut,
+    summary="修改用户租户/角色/启用状态",
+)
+async def update_user(
+    payload: UserUpdateRequest,
+    username: str = Path(..., pattern=USERNAME_PATTERN),
+    actor: User = Depends(require_authenticated_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    user = await user_management.update_user(db, actor, username, payload)
+    return UserAdminOut.model_validate(user)
+
+
+@router.post(
+    "/users/{username}/reset-password",
+    summary="管理员重置用户密码",
+)
+async def reset_user_password(
+    payload: ResetPasswordRequest,
+    username: str = Path(..., pattern=USERNAME_PATTERN),
+    actor: User = Depends(require_authenticated_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    await user_management.reset_password(db, actor, username, payload)
+    return {"status": "ok", "message": "密码已重置，旧令牌已全部失效"}
+
+
+@router.get(
+    "/tenants",
+    response_model=list[TenantSummary],
+    summary="按用户表聚合的租户摘要",
+)
+async def list_tenants(
+    actor: User = Depends(require_authenticated_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    return await user_management.list_tenants(db, actor)
 
 
 @router.post("/ingestion_jobs/recover")

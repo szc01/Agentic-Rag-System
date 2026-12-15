@@ -181,6 +181,25 @@ async def require_admin(user: Optional[User] = Depends(get_current_user)) -> Opt
     return user
 
 
+async def require_authenticated_admin(
+    user: Optional[User] = Depends(get_current_user),
+) -> User:
+    """用户管理接口专用：必须已登录且是管理员，开发模式不再放行。
+
+    与 ``require_admin`` 的区别：``auth_enabled=False`` 时 ``get_current_user``
+    返回 None，``require_admin`` 会把它当“开发模式管理员”放行；用户管理能创建
+    账号、改角色、重置密码，绝不能在未鉴权模式下匿名可用，因此这里显式拒绝 None。
+    """
+    if user is None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="用户管理接口要求开启鉴权并登录管理员账号",
+        )
+    if user.role not in ADMIN_ROLES:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="需要管理员权限")
+    return user
+
+
 async def require_superadmin(
     user: Optional[User] = Depends(get_current_user),
 ) -> Optional[User]:

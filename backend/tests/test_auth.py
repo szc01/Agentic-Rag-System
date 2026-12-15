@@ -426,7 +426,12 @@ class TestProtectedRoutesWiring:
             token = create_access_token("alice", "analyst")
             resp = client.get("/api/auth/me", headers={"Authorization": f"Bearer {token}"})
             assert resp.status_code == 200
-            assert resp.json() == {"username": "alice", "role": "analyst", "is_active": True}
+            assert resp.json() == {
+                "username": "alice",
+                "tenant_id": "default",
+                "role": "analyst",
+                "is_active": True,
+            }
         finally:
             fastapi_app.dependency_overrides.pop(get_db, None)
 

@@ -51,6 +51,7 @@ class TokenResponse(BaseModel):
 class UserOut(BaseModel):
     """当前用户信息"""
     username: str
+    tenant_id: str
     role: str
     is_active: bool
 
@@ -228,5 +229,12 @@ async def me(user: User | None = Depends(get_current_user)):
     auth_enabled=False（开发模式）时返回 dev 占位用户，前端不会误判为未登录。
     """
     if user is None:
-        return UserOut(username="dev", role="dev", is_active=True)
-    return UserOut(username=user.username, role=user.role, is_active=user.is_active)
+        return UserOut(
+            username="dev", tenant_id="default", role="dev", is_active=True
+        )
+    return UserOut(
+        username=user.username,
+        tenant_id=user.tenant_id or "default",
+        role=user.role,
+        is_active=user.is_active,
+    )
