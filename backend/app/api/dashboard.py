@@ -1,16 +1,26 @@
-"""运营看板 API：统计数据 / 热点问题 / 低置信队列"""
-from fastapi import APIRouter, Depends
+"""运营看板 API：统计数据 / 热点问题 / 低置信队列 / 检索指标"""
+from datetime import timedelta
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func
-from datetime import datetime, timedelta
 
 from app.database import get_db
 from app.access import AccessScope, get_access_scope
 from app.models.document import Document
 from app.models.chunk import Chunk
 from app.models.query_log import QueryLog
+from app.utils.time import utc_now_naive
 
 router = APIRouter()
+
+# 查询参数上下界：避免 limit=0 静默返回空、limit=10**9 把库拖死。
+# 用 Annotated 形式，默认值仍是普通 int，直接调用函数也不受影响。
+HotQueryLimit = Annotated[int, Query(ge=1, le=100)]
+HotQueryDays = Annotated[int, Query(ge=1, le=365)]
+LowConfidenceLimit = Annotated[int, Query(ge=1, le=200)]
+MetricsDays = Annotated[int, Query(ge=1, le=365)]
 
 
 @router.get("/stats")
@@ -33,7 +43,7 @@ async def dashboard_stats(
     ).scalar() or 0
 
     # 近 7 天查询量
-    seven_days_ago = datetime.utcnow() - timedelta(days=7)
+    seven_days_ago = utc_now_naive() - timedelta(days=7)
     recent_queries = (
         await db.execute(
             select(func.count(QueryLog.id)).where(QueryLog.created_at >= seven_days_ago)
@@ -61,13 +71,13 @@ async def dashboard_stats(
 
 @router.get("/hot-queries")
 async def hot_queries(
-    limit: int = 20,
-    days: int = 7,
+    limit: HotQueryLimit = 20,
+    days: HotQueryDays = 7,
     db: AsyncSession = Depends(get_db),
     scope: AccessScope = Depends(get_access_scope),
 ):
     """Top N 热点问题（按查询频次排序）"""
-    since = datetime.utcnow() - timedelta(days=days)
+    since = utc_now_naive() - timedelta(days=days)
     result = await db.execute(
         select(
             QueryLog.question,
@@ -89,7 +99,7 @@ async def hot_queries(
 
 @router.get("/low-confidence")
 async def low_confidence_queue(
-    limit: int = 50,
+    limit: LowConfidenceLimit = 50,
     db: AsyncSession = Depends(get_db),
     scope: AccessScope = Depends(get_access_scope),
 ):
@@ -116,33 +126,29 @@ async def low_confidence_queue(
 
 @router.get("/metrics")
 async def retrieval_metrics(
-    days: int = 7,
+    days: MetricsDays = 7,
     db: AsyncSession = Depends(get_db),
     scope: AccessScope = Depends(get_access_scope),
 ):
-    """检索性能指标（延迟分布、命中率趋势等）"""
-    since = datetime.utcnow() - timedelta(days=days)
+    """检索性能指标（延迟分布、成本）"""
+    since = utc_now_naive() - timedelta(days=days)
 
-    # 平均延迟
-    avg_latency = (
+    # 延迟一次性聚合：计数 / 平均 / P95 共用同一条 SQL，
+    # 不再把窗口内全部 latency_ms 拉进 Python 排序（省掉整表传输与 O(n) 内存）。
+    # percentile_cont 是 PostgreSQL 有序集聚合（PG 9.4+）。
+    latency_agg = (
         await db.execute(
-            select(func.avg(QueryLog.latency_ms)).where(
-                QueryLog.created_at >= since, QueryLog.latency_ms > 0
+            select(
+                func.count(QueryLog.id),
+                func.avg(QueryLog.latency_ms),
+                func.percentile_cont(0.95).within_group(QueryLog.latency_ms),
             )
+            .where(QueryLog.created_at >= since)
+            .where(QueryLog.latency_ms > 0)
             .where(*scope.conditions(QueryLog))
         )
-    ).scalar() or 0
-
-    # P95 延迟（简化：取排序后 95% 位置）
-    all_latencies = (
-        await db.execute(
-            select(QueryLog.latency_ms)
-            .where(QueryLog.created_at >= since, QueryLog.latency_ms > 0)
-            .where(*scope.conditions(QueryLog))
-            .order_by(QueryLog.latency_ms)
-        )
-    ).scalars().all()
-    p95_latency = all_latencies[int(len(all_latencies) * 0.95)] if all_latencies else 0
+    ).one()
+    latency_count, avg_latency, p95_latency = latency_agg
 
     token_total, cost_total, cost_avg = (
         await db.execute(
@@ -156,11 +162,13 @@ async def retrieval_metrics(
         )
     ).one()
 
+    # 空窗口时 count=0、avg/p95 为 None → 三个值统一归 0。
+    # P95 取整策略固定：先 round 四舍五入再 int（不用 Python 的截断）。
     return {
         "period_days": days,
-        "avg_latency_ms": round(float(avg_latency), 1),
-        "p95_latency_ms": int(p95_latency),
-        "total_queries_in_period": len(all_latencies),
+        "avg_latency_ms": round(float(avg_latency or 0.0), 1),
+        "p95_latency_ms": int(round(float(p95_latency or 0.0))),
+        "total_queries_in_period": int(latency_count or 0),
         "total_llm_tokens": int(token_total or 0),
         "total_estimated_cost_cny": round(float(cost_total or 0.0), 6),
         "avg_estimated_cost_cny": round(float(cost_avg or 0.0), 8),

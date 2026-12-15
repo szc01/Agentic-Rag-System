@@ -7,7 +7,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from datetime import datetime
 from html import escape as _escape_html
 from html.parser import HTMLParser
 
@@ -23,6 +22,7 @@ from app.access import AccessScope, coerce_scope, get_access_scope
 from app.database import get_db, AsyncSessionLocal
 from app.models.report import Report
 from app.usage import track_usage
+from app.utils.time import utc_now_naive
 
 logger = logging.getLogger(__name__)
 
@@ -404,7 +404,7 @@ async def _generate_report_task(report_id: int, scope_data: dict | None = None) 
                 "usage": usage_data,
             }
             report.status = "ready"
-            report.completed_at = datetime.utcnow()
+            report.completed_at = utc_now_naive()
             await db.commit()
             logger.info(f"报告 {report_id} 生成完成: "
                         f"chunks={report.stats['chunks_used']}, "
@@ -427,7 +427,7 @@ async def _generate_report_task(report_id: int, scope_data: dict | None = None) 
             logger.exception(f"报告 {report_id} 生成失败")
             report.status = "failed"
             report.error = f"{type(e).__name__}: {e}"
-            report.completed_at = datetime.utcnow()
+            report.completed_at = utc_now_naive()
             await db.commit()
 
 

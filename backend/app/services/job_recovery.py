@@ -35,7 +35,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import datetime
 
 from sqlalchemy import select
 
@@ -45,6 +44,7 @@ from app.models.document import Document
 from app.models.ingestion_job import IngestionJob
 from app.models.report import Report
 from app.services.ingestion_jobs import run_ingestion_job
+from app.utils.time import utc_now_naive
 
 logger = logging.getLogger(__name__)
 
@@ -137,7 +137,7 @@ async def fail_stale_generating_reports(db) -> list[int]:
         await db.execute(select(Report).where(Report.status == "generating"))
     ).scalars().all()
 
-    now = datetime.utcnow()
+    now = utc_now_naive()
     changed: list[int] = []
     for report in rows:
         if report.status != "generating":

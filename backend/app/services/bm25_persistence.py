@@ -28,13 +28,13 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Optional
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.bm25_index_state import BM25IndexState
+from app.utils.time import utc_now_naive
 
 if TYPE_CHECKING:
     from app.services.retriever import HybridRetriever
@@ -219,7 +219,7 @@ async def save_snapshot(
     snapshot_state = {
         "version": SCHEMA_VERSION,
         # F18：saved_at 用 UTC ISO（与库里的 naive UTC 时间口径一致，不再写本地时间）
-        "saved_at": datetime.now(timezone.utc).replace(tzinfo=None).isoformat(timespec="seconds"),
+        "saved_at": utc_now_naive().isoformat(timespec="seconds"),
         "chunk_count": len(chunk_ids),
         "total_tokens": total_tokens,
         # 倒排表
