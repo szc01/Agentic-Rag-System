@@ -24,6 +24,54 @@ MAX_ITERATIONS = 3
 
 # ── Node 函数（每个 Agent 对应一个 Node）──────────
 
+def _normalize_query_key(query: str) -> str:
+    """建议查询的比较键：去首尾空白 + 折叠内部空白 + 小写。
+
+    「q1 / Q1 / "  q1  "」必须算同一条，否则 Critic 换个大小写就能让同一轮
+    建议被反复追加，循环白跑。
+    """
+    return " ".join(query.strip().split()).lower()
+
+
+def _merge_suggested_queries(
+    plan: list[SubQuery],
+    suggested_queries: list[str] | None,
+    max_extra: int = 2,
+) -> list[SubQuery]:
+    """挑出**真正新增**的 Critic 建议，返回待追加到 plan 的 SubQuery 列表。
+
+    规则（F11，critic_node 与流式循环共用这一处，不复制两套逻辑）：
+      - 过滤空建议（非字符串 / 全空白直接跳过）；
+      - 与当前完整 plan（原始计划 + 已追加建议）比较，重复则跳过；
+      - 同一批建议内部也去重；
+      - 最多追加 ``max_extra``（默认 2）条；
+      - 保留**原始查询文本**（不返回归一化后的字符串），rationale 统一为
+        「Critic 建议补充」。
+
+    全部建议都重复时返回空列表：调用方不追加查询，循环会因
+    ``current_query_index == len(plan)`` 自然进入 Synthesizer，
+    不会为了跑满迭代次数硬造查询。
+    """
+    seen = {
+        _normalize_query_key(sq.query)
+        for sq in (plan or [])
+        if getattr(sq, "query", "")
+    }
+
+    extra: list[SubQuery] = []
+    for q in suggested_queries or []:
+        if not isinstance(q, str) or not q.strip():
+            continue
+        key = _normalize_query_key(q)
+        if key in seen:
+            continue
+        seen.add(key)
+        extra.append(SubQuery(q, "Critic 建议补充"))
+        if len(extra) >= max_extra:
+            break
+    return extra
+
+
 async def planner_node(state: GraphState) -> dict:
     """Node 1: Planner — 问题分解"""
     logger.info("=== [Planner] 开始 ===")
@@ -56,7 +104,10 @@ async def retrieval_node(state: GraphState, config: RunnableConfig) -> dict:
 
 
 async def critic_node(state: GraphState) -> dict:
-    """Node 3: Critic — 信息充分性审查（不充分时把建议查询追加进 plan）"""
+    """Node 3: Critic — 信息充分性审查（不充分时把建议查询追加进 plan）
+
+    F11：迭代上限由本节点（编排层）统一强制；Critic 自己只做判断。
+    """
     logger.info("=== [Critic] 开始 ===")
     result = await critic_agent.critique(state)
 
@@ -66,18 +117,17 @@ async def critic_node(state: GraphState) -> dict:
 
     verdict = result["critic_verdict"]
 
-    # 防死循环：达到上限强制标记充分（critique 内部已兜底，这里双保险）
+    # 防死循环：达到上限强制标记充分（Critic 已不再自己兜底，这里是唯一权威出口之一）
     max_iterations = state.get("max_iterations", MAX_ITERATIONS)
     if new_iterations >= max_iterations:
         verdict.sufficient = True
         verdict.reasoning += f" [强制终止：已达 {max_iterations} 轮]"
 
-    # 不充分且 Critic 给出建议 → 追加到 plan，让 retrieval 再跑一轮
-    if not verdict.sufficient and verdict.suggested_queries:
-        plan = list(state.get("plan", []))
-        extra = [SubQuery(q, "Critic 建议补充") for q in verdict.suggested_queries[:2]]
+    # 不充分 → 追加**去重后**的建议查询，让 retrieval 再跑一轮
+    if not verdict.sufficient:
+        extra = _merge_suggested_queries(state.get("plan", []), verdict.suggested_queries)
         if extra:
-            result["plan"] = plan + extra
+            result["plan"] = list(state.get("plan", [])) + extra
             logger.info(f"→ 追加 {len(extra)} 个补充子查询: {[s.query for s in extra]}")
 
     return result
@@ -522,12 +572,9 @@ async def run_agentic_query_stream(
             critic_verdict.sufficient = True
             critic_verdict.reasoning += f" [强制终止：已达 {max_iterations} 轮]"
 
-        if not critic_verdict.sufficient and critic_verdict.suggested_queries:
-            extra = [
-                SubQuery(q, "Critic 建议补充")
-                for q in critic_verdict.suggested_queries[:2]
-            ]
-            plan = plan + extra
+        # 追加建议：与 critic_node 共用同一处去重/上限逻辑
+        if not critic_verdict.sufficient:
+            plan = plan + _merge_suggested_queries(plan, critic_verdict.suggested_queries)
 
         yield {
             "type": "status",

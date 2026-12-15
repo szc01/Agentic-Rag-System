@@ -383,6 +383,13 @@ python scripts/eval_end_to_end.py --limit 66
 
 Critic 摘要展示条数同样来自配置 `CRITIC_MAX_CHUNKS`（默认 20），「还有 N 条未展示」按实际上限计算。
 
+#### Critic 建议去重与迭代上限单一出口
+
+- Critic 是**纯判断器**：即使 `iterations` 已达上限也如实返回 insufficient，不改写 `sufficient` / `reasoning`；`iterations` 只作为 prompt 上下文；
+- 迭代上限由编排层统一执行（`graph.critic_node`、流式循环、`should_continue_retrieval`）；
+- 建议查询由 `graph._merge_suggested_queries` 统一处理（两条路径共用）：归一化比较键 `" ".join(q.strip().split()).lower()`、过滤空建议、与**当前完整 plan**（原计划 + 已追加）比较去重、批内也去重、最多追加 2 条并保留原始查询文本；
+- 全部建议都重复时不追加，循环因 `current_query_index == len(plan)` 自然进入 Synthesizer，不会为了跑满迭代次数硬造查询。
+
 ### PII、提示词注入与引用强校验
 
 - 文档入库前对手机号、身份证、邮箱、银行卡、API Key 等做脱敏，并记录 `pii_types`；

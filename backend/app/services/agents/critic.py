@@ -34,6 +34,8 @@ CRITIC_USER_TEMPLATE = """用户原始问题：
 已检索到的信息摘要（共 {chunk_count} 条片段）：
 {chunks_summary}
 
+当前已进行的检索轮次：{iterations}
+
 请判断这些信息是否足够回答用户问题。
 
 以 JSON 格式输出：
@@ -58,10 +60,10 @@ class CriticAgent:
     这是 Agentic RAG 的核心差异化点：
       - 单轮 RAG 检索一次就生成答案
       - Agentic RAG 通过 Critic 判断是否需要"再查一轮"
-    
-    安全机制：
-      - max_iterations 上限防止死循环
-      - confidence 阈值控制回退策略
+
+    边界（F11）：Critic 是**纯判断器**。它不再自己强制终止，
+    ``iterations`` 只作为 prompt 上下文；迭代上限由编排层（graph.critic_node /
+    流式循环 / should_continue_retrieval）统一执行。
     """
 
     def __init__(self, confidence_threshold: float = 0.7):
@@ -76,10 +78,13 @@ class CriticAgent:
     async def critique(self, state: GraphState) -> dict:
         """
         审视当前检索结果是否充分。
-        
+
+        F11：本方法**只做判断**——即使 ``iterations`` 已达上限，也如实返回
+        insufficient，不改写 sufficient / reasoning；强制终止由编排层负责。
+
         Args:
             state: 当前图状态
-            
+
         Returns:
             更新 critic_verdict 字段
         """
@@ -96,6 +101,7 @@ class CriticAgent:
                 question=question,
                 chunk_count=len(chunks),
                 chunks_summary=chunks_summary,
+                iterations=iterations,
             )),
         ]
 
@@ -123,13 +129,6 @@ class CriticAgent:
 
         # 解析 JSON
         verdict = self._parse_verdict(raw_text)
-        
-        # 安全兜底：达到最大迭代次数时强制标记为 sufficient
-        max_iterations = state.get("max_iterations", 3)
-        if iterations >= max_iterations:
-            logger.warning(f"Critic: 达到最大迭代次数 {max_iterations}，强制终止")
-            verdict.sufficient = True
-            verdict.reasoning += f" [强制终止：已达 {max_iterations} 轮]"
 
         logger.info(
             f"Critic: sufficient={verdict.sufficient}, "
