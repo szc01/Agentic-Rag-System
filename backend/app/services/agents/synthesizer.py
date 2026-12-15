@@ -34,8 +34,20 @@ def _strip_citation_markers(text: str) -> str:
 
     降级答案是把原文直接拼进答案的：如果片段里自带 `[9]` 这类标记，
     会让 enforce_citations / 增量校验把它当成越界引用而整体拒答。
+    标题与报告主题同样要剥（它们也会被拼进降级文本）。
     """
     return re.sub(r"\[\s*\d+\s*\]", "", text or "")
+
+
+async def _aclose_quietly(stream) -> None:
+    """关闭底层异步流；关闭失败不能盖掉真正要抛的异常。"""
+    aclose = getattr(stream, "aclose", None)
+    if aclose is None:
+        return
+    try:
+        await aclose()
+    except Exception:  # noqa: BLE001
+        logger.debug("关闭 LLM 流失败（忽略）", exc_info=True)
 
 
 # ── Prompt 模板 ────────────────────────────────
@@ -311,8 +323,40 @@ class SynthesizerAgent:
         parts: list[str] = []
         buffer = ""
         emitted = False
+        stream = guarded_astream(self.llm, messages, role="synthesizer")
         try:
-            async for chunk in guarded_astream(self.llm, messages, role="synthesizer"):
+            while True:
+                # R4-1：**只有「从 LLM 拉下一个 chunk」这一步**的异常才进入降级判断。
+                # 循环体（记账 / 取文本 / 增量引用校验 / yield）里的异常一律向上抛，
+                # 否则 record_llm_usage 之类的编程错误会被当成 LLM 故障洗成降级答案，
+                # 还会被错误计入 rag_llm_fallbacks_total。
+                try:
+                    chunk = await stream.__anext__()
+                except StopAsyncIteration:
+                    break
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    if emitted:
+                        # 已经推过至少一个 token：半截答案不能被 done 覆盖，直接抛出，
+                        # 由 /chat/stream 的 error 事件 + 前端 turn.error 处理。
+                        logger.warning(
+                            f"Synthesizer(stream) 已输出 token 后失败，不降级："
+                            f"{type(e).__name__}: {e}"
+                        )
+                        raise
+                    reason = record_llm_fallback("synthesizer", e)
+                    logger.warning(
+                        f"Synthesizer(stream) 首 token 前降级（{reason}）：{type(e).__name__}: {e}"
+                    )
+                    fallback = self._fallback_result(chunks)
+                    # 与正常流同一口径：降级文本也必须先过增量引用校验再推出
+                    assert_citation_markers_in_range(fallback["answer"], len(chunks))
+                    yield ("token", fallback["answer"])
+                    yield ("result", fallback)
+                    return
+
+                # —— 以下全部在降级捕获范围之外，异常直接向上抛 ——
                 record_llm_usage(chunk, settings.llm_model)
                 token = self._chunk_to_text(chunk)
                 if not token:
@@ -325,28 +369,10 @@ class SynthesizerAgent:
                 assert_citation_markers_in_range(buffer, len(chunks))
                 emitted = True
                 yield ("token", token)
-        except CitationValidationError:
-            # 引用越界是**本系统自己的校验失败**，不是 LLM 故障：必须原样抛出，
-            # 交给 SSE error 事件处理；绝不能降级成抽取式答案把越界标记洗掉。
-            raise
-        except asyncio.CancelledError:
-            raise
-        except Exception as e:
-            if emitted:
-                # 已经推过至少一个 token：半截答案不能被 done 覆盖，直接抛出，
-                # 由 /chat/stream 的 error 事件 + 前端 turn.error 处理。
-                logger.warning(
-                    f"Synthesizer(stream) 已输出 token 后失败，不降级：{type(e).__name__}: {e}"
-                )
-                raise
-            reason = record_llm_fallback("synthesizer", e)
-            logger.warning(f"Synthesizer(stream) 首 token 前降级（{reason}）：{type(e).__name__}: {e}")
-            fallback = self._fallback_result(chunks)
-            # 与正常流同一口径：降级文本也必须先过增量引用校验再推出
-            assert_citation_markers_in_range(fallback["answer"], len(chunks))
-            yield ("token", fallback["answer"])
-            yield ("result", fallback)
-            return
+        finally:
+            # 提前退出（越界 / 消费者 break / 本函数被关闭）时把底层流关掉；
+            # 关闭失败不能盖掉真正要抛的异常。
+            await _aclose_quietly(stream)
 
         raw_answer = buffer.strip()
         raw_answer = redact_pii(raw_answer).text
@@ -374,11 +400,16 @@ class SynthesizerAgent:
         })
 
     # ── F09：LLM 不可用时的抽取式降级 ──────────────
+    @staticmethod
+    def _fallback_title(chunk: dict) -> str:
+        """降级文本里的文档标题（同样要剥 `[数字]`，否则会被当成越界引用）。"""
+        return _strip_citation_markers(chunk.get("document_title") or "未知文档")
+
     def _fallback_answer_text(self, chunks: list[dict]) -> str:
         """把已检索片段直接抽成带合法 [n] 标记的降级答案（不编造、不调 LLM）。"""
         lines = ["（LLM 不可用，以下内容直接抽取自本次检索到的片段）", ""]
         for i, ch in enumerate(chunks, start=1):
-            title = ch.get("document_title") or "未知文档"
+            title = self._fallback_title(ch)
             snippet = _strip_citation_markers(
                 (ch.get("content") or "").strip().replace("\n", " ")
             )
@@ -390,7 +421,7 @@ class SynthesizerAgent:
         sections = ["背景", "现状", "技术方案", "案例", "趋势"]
         buckets: dict[str, list[str]] = {s: [] for s in sections}
         for i, ch in enumerate(chunks, start=1):
-            title = ch.get("document_title") or "未知文档"
+            title = self._fallback_title(ch)
             snippet = _strip_citation_markers(
                 (ch.get("content") or "").strip().replace("\n", " ")
             )
@@ -399,7 +430,7 @@ class SynthesizerAgent:
             )
 
         lines = [
-            f"# {topic}",
+            f"# {_strip_citation_markers(topic)}",
             "",
             "> LLM 不可用，以下为基于本次检索片段的抽取式降级报告。",
             "",
@@ -411,8 +442,7 @@ class SynthesizerAgent:
 
         lines.append("## 参考文献")
         for i, ch in enumerate(chunks, start=1):
-            title = ch.get("document_title") or "未知文档"
-            lines.append(f"[{i}] 《{title}》")
+            lines.append(f"[{i}] 《{self._fallback_title(ch)}》")
         return "\n".join(lines)
 
     def _fallback_result(self, chunks: list[dict]) -> dict:

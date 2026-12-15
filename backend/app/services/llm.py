@@ -144,7 +144,8 @@ def build_chat_model(role: str, **kwargs: Any) -> ChatOpenAI:
     """统一构造 ``ChatOpenAI``，补上超时与有限重试。
 
     保留各 Agent 原有的 temperature / max_tokens / streaming / stream_usage 等参数；
-    model / base_url / api_key 默认取 settings，显式传入可覆盖。
+    model / base_url / api_key 默认取 settings，**显式传入可覆盖**（用 setdefault
+    合并，避免"显式关键字 + **kwargs"造成的 multiple values TypeError）。
 
     字段名以**已安装的 langchain-openai** 为准：本仓库装的是 1.6.2，
     超时字段是 ``request_timeout``（alias ``timeout``）、重试是 ``max_retries``；
@@ -156,12 +157,11 @@ def build_chat_model(role: str, **kwargs: Any) -> ChatOpenAI:
     if "max_retries" not in kwargs:
         kwargs["max_retries"] = int(settings.llm_max_retries)
 
-    return ChatOpenAI(
-        model=settings.llm_model,
-        base_url=settings.openai_base_url,
-        api_key=settings.openai_api_key,
-        **kwargs,
-    )
+    kwargs.setdefault("model", settings.llm_model)
+    kwargs.setdefault("base_url", settings.openai_base_url)
+    kwargs.setdefault("api_key", settings.openai_api_key)
+
+    return ChatOpenAI(**kwargs)
 
 
 # ── 带熔断保护的调用封装 ─────────────────────────

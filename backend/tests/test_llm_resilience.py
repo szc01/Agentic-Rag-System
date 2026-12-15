@@ -106,6 +106,21 @@ class TestBuildChatModel:
         with pytest.raises(ValueError):
             build_chat_model("nobody")
 
+    def test_model_base_url_and_api_key_can_be_overridden(self):
+        """文档写的是「显式传入可覆盖」，实现必须真的允许覆盖（R4-3）。"""
+        m = build_chat_model(
+            "planner",
+            model="other-model",
+            base_url="http://127.0.0.1:9/v1",
+            api_key="sk-override-test",
+        )
+        assert m.model_name == "other-model"
+        assert m.openai_api_key.get_secret_value() == "sk-override-test"
+        assert str(m.openai_api_base).startswith("http://127.0.0.1:9")
+        # 覆盖不影响超时/重试的补齐
+        assert m.request_timeout == settings.llm_timeout_seconds
+        assert m.max_retries == settings.llm_max_retries
+
 
 # ── 2. 熔断器 ───────────────────────────────────
 
@@ -478,6 +493,46 @@ class TestSynthesizerDegradation:
         assert "[9]" not in result["answer"]
 
     @pytest.mark.asyncio
+    async def test_fallback_strips_markers_from_document_title(self):
+        """R4-2：标题里的 [99] 同样会被引用校验当成越界标记，必须一起剥掉。"""
+        from app.services.agents.synthesizer import synthesizer_agent
+
+        chunk = _chunk(1)
+        chunk["document_title"] = "文档[99]"
+        mock_llm = MagicMock()
+        mock_llm.ainvoke = AsyncMock(side_effect=TimeoutError("超时"))
+
+        state = {"question": "q", "retrieved_chunks": [chunk], "critic_verdict": None}
+        with patch.object(synthesizer_agent, "llm", mock_llm):
+            result = await synthesizer_agent.synthesize(state)
+
+        assert result["citation_valid"] is True
+        assert result["confidence_score"] == 0.3
+        assert "[99]" not in result["answer"]
+
+    @pytest.mark.asyncio
+    async def test_report_fallback_strips_markers_from_title_and_topic(self):
+        from app.services.agents.synthesizer import synthesizer_agent
+
+        chunk = _chunk(1)
+        chunk["document_title"] = "文档[99]"
+        mock_llm = MagicMock()
+        mock_llm.ainvoke = AsyncMock(side_effect=TimeoutError("超时"))
+
+        state = {
+            "question": "主题[77]",
+            "retrieved_chunks": [chunk],
+            "critic_verdict": None,
+        }
+        with patch.object(synthesizer_agent, "llm", mock_llm):
+            result = await synthesizer_agent.synthesize_report(state)
+
+        assert result["citation_valid"] is True
+        assert result["confidence_score"] == 0.3
+        assert "[99]" not in result["answer"]
+        assert "[77]" not in result["answer"]
+
+    @pytest.mark.asyncio
     async def test_cancelled_error_is_not_degraded(self):
         from app.services.agents.synthesizer import synthesizer_agent
 
@@ -617,6 +672,150 @@ class TestSynthesizerStreamDegradation:
         assert "".join(tokens) == "RAG 是检索增强生成[1]。"
         assert result["confidence_score"] == 0.88
         assert llm_circuit_breaker.consecutive_failures == 0
+
+
+class TestStreamDegradationScope:
+    """R4-1：降级捕获范围必须只覆盖「从 LLM 拉下一个 chunk」这一步。
+
+    循环体里的 record_llm_usage / _chunk_to_text / 增量引用校验 / yield 出错时
+    属于**编程错误**，必须原样抛出：不产出 token、不产出 result、不计入
+    LLM_FALLBACKS、不给熔断器记失败。
+    """
+
+    @staticmethod
+    def _state(chunk_count: int = 1) -> dict:
+        return {
+            "question": "什么是 RAG",
+            "retrieved_chunks": [_chunk(i + 1) for i in range(chunk_count)],
+            "critic_verdict": CriticVerdict(sufficient=True, confidence=0.88),
+        }
+
+    @staticmethod
+    def _counters() -> dict:
+        return {
+            reason: _counter("synthesizer", reason)
+            for reason in ("circuit_open", "timeout", "error")
+        }
+
+    @pytest.mark.asyncio
+    async def test_body_error_before_first_token_propagates(self, monkeypatch):
+        from app.services.agents import synthesizer as synth_mod
+        from app.services.agents.synthesizer import synthesizer_agent
+
+        async def good_astream(messages):
+            yield _Chunk("LLM 正常产出的 token")
+
+        mock_llm = MagicMock()
+        mock_llm.astream = good_astream
+
+        def boom(*_args, **_kwargs):
+            raise RuntimeError("programmer bug")
+
+        monkeypatch.setattr(synth_mod, "record_llm_usage", boom)
+
+        before = self._counters()
+        events: list[tuple[str, object]] = []
+        with patch.object(synthesizer_agent, "llm", mock_llm):
+            with pytest.raises(RuntimeError, match="programmer bug"):
+                async for kind, payload in synthesizer_agent.synthesize_stream(self._state(1)):
+                    events.append((kind, payload))
+
+        assert events == [], "编程错误不能产出任何 token / result"
+        assert self._counters() == before, "非 LLM 故障不得计入 LLM_FALLBACKS"
+        assert llm_circuit_breaker.consecutive_failures == 0
+
+    @pytest.mark.asyncio
+    async def test_chunk_to_text_error_propagates(self, monkeypatch):
+        from app.services.agents import synthesizer as synth_mod
+        from app.services.agents.synthesizer import synthesizer_agent
+
+        async def good_astream(messages):
+            yield _Chunk("LLM 正常产出的 token")
+
+        mock_llm = MagicMock()
+        mock_llm.astream = good_astream
+
+        def boom(*_args, **_kwargs):
+            raise RuntimeError("chunk_to_text bug")
+
+        monkeypatch.setattr(
+            synth_mod.SynthesizerAgent, "_chunk_to_text", staticmethod(boom)
+        )
+
+        before = self._counters()
+        events: list[tuple[str, object]] = []
+        with patch.object(synthesizer_agent, "llm", mock_llm):
+            with pytest.raises(RuntimeError, match="chunk_to_text bug"):
+                async for kind, payload in synthesizer_agent.synthesize_stream(self._state(1)):
+                    events.append((kind, payload))
+
+        assert events == []
+        assert self._counters() == before
+        assert llm_circuit_breaker.consecutive_failures == 0
+
+    @pytest.mark.asyncio
+    async def test_body_error_after_first_token_propagates(self, monkeypatch):
+        """已经推过 token 之后循环体出错，同样不能降级或补发 result。"""
+        from app.services.agents import synthesizer as synth_mod
+        from app.services.agents.synthesizer import synthesizer_agent
+
+        async def good_astream(messages):
+            yield _Chunk("前半句")
+            yield _Chunk("后半句")
+
+        mock_llm = MagicMock()
+        mock_llm.astream = good_astream
+
+        calls = {"n": 0}
+
+        def flaky(*_args, **_kwargs):
+            calls["n"] += 1
+            if calls["n"] >= 2:
+                raise RuntimeError("programmer bug")
+
+        monkeypatch.setattr(synth_mod, "record_llm_usage", flaky)
+
+        before = self._counters()
+        tokens: list[str] = []
+        result = None
+        with patch.object(synthesizer_agent, "llm", mock_llm):
+            with pytest.raises(RuntimeError, match="programmer bug"):
+                async for kind, payload in synthesizer_agent.synthesize_stream(self._state(1)):
+                    if kind == "token":
+                        tokens.append(payload)
+                    else:
+                        result = payload
+
+        assert tokens == ["前半句"]
+        assert result is None
+        assert self._counters() == before
+        assert llm_circuit_breaker.consecutive_failures == 0
+
+    @pytest.mark.asyncio
+    async def test_stream_fallback_strips_markers_from_title(self):
+        """R4-2：流式降级同样不能被标题里的 [99] 打成无来源拒答。"""
+        from app.services.agents.synthesizer import synthesizer_agent
+
+        async def failing_astream(messages):
+            raise TimeoutError("拉流就失败")
+            yield _Chunk("永远不会到这里")  # pragma: no cover
+
+        mock_llm = MagicMock()
+        mock_llm.astream = failing_astream
+
+        state = self._state(1)
+        state["retrieved_chunks"][0]["document_title"] = "文档[99]"
+
+        result = None
+        with patch.object(synthesizer_agent, "llm", mock_llm):
+            async for kind, payload in synthesizer_agent.synthesize_stream(state):
+                if kind == "result":
+                    result = payload
+
+        assert result is not None
+        assert result["citation_valid"] is True
+        assert result["confidence_score"] == 0.3
+        assert "[99]" not in result["answer"]
 
 
 # ── 8. QueryEnhancer 接入熔断 ───────────────────
