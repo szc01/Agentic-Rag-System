@@ -80,6 +80,45 @@ def _retriever_with(chunks=(("深度学习", 1),)):
     return r
 
 
+class _IdentityMapSession:
+    """模拟 SQLAlchemy 的 identity map：查询命中缓存时返回旧对象。
+
+    真实语义：同一个 session 之前已把快照行加载进 identity map（典型路径
+    ``update_chunks → ensure_index → load_snapshot``），后续
+    ``select(...).with_for_update()`` 虽然发出了 FOR UPDATE，但返回的仍是缓存
+    对象、属性不会自动刷新；只有带 ``populate_existing=True`` 才会用数据库最新
+    值覆盖缓存。R6-1 的回归就靠这个替身钉住。
+    """
+
+    def __init__(self, cached_row, db_row):
+        self.cached_row = cached_row
+        self.db_row = db_row
+        self.statements: list = []
+        self.commits = 0
+        self.rollbacks = 0
+
+    @staticmethod
+    def _options(stmt) -> dict:
+        getter = getattr(stmt, "get_execution_options", None)
+        if getter is not None:
+            return dict(getter() or {})
+        return dict(getattr(stmt, "_execution_options", {}) or {})
+
+    async def execute(self, stmt):
+        self.statements.append(stmt)
+        reuse_cache = not self._options(stmt).get("populate_existing")
+        row = self.cached_row if reuse_cache else self.db_row
+        result = MagicMock()
+        result.scalar_one_or_none.return_value = row
+        return result
+
+    async def commit(self):
+        self.commits += 1
+
+    async def rollback(self):
+        self.rollbacks += 1
+
+
 # ── 1. revision 语义 ─────────────────────────────
 
 
@@ -272,6 +311,75 @@ class TestSnapshotCas:
 
         session.rollback = boom
         assert await save_snapshot(r, session) is False
+
+    @pytest.mark.asyncio
+    async def test_conflict_detected_through_identity_map_cache(self):
+        """R6-1：同一 session 已缓存旧行时，CAS 必须读到锁内的最新 revision。
+
+        探针配置：identity map 里缓存的是 rev=1，数据库实际已是 rev=2。
+        查询若不带 populate_existing，读到的仍是缓存对象 rev=1 → 误判一致 →
+        把别人的新快照覆盖掉。
+        """
+        cached = _row(revision=1, marker="cached-row")
+        fresh = _row(revision=2, marker="newer-writer")
+        session = _IdentityMapSession(cached_row=cached, db_row=fresh)
+
+        r = _retriever_with()
+        r._snapshot_revision = 1
+
+        assert await save_snapshot(r, session) is False
+        assert session.commits == 0
+        assert session.rollbacks >= 1
+        assert cached.state["marker"] == "cached-row", "缓存对象不应被拿来当写入目标"
+        assert fresh.state["revision"] == 2
+        assert fresh.state["marker"] == "newer-writer", "冲突时绝不能覆盖别人的快照"
+        assert r._snapshot_revision == 1
+
+    @pytest.mark.asyncio
+    async def test_force_reads_fresh_revision_through_identity_map(self):
+        """force 也要基于数据库最新 revision 递增，不能用缓存旧值。"""
+        cached = _row(revision=1)
+        fresh = _row(revision=4)
+        session = _IdentityMapSession(cached_row=cached, db_row=fresh)
+
+        r = _retriever_with()
+        r._snapshot_revision = 1
+
+        assert await save_snapshot(r, session, force=True) is True
+        assert fresh.state["revision"] == 5, "force 应以 DB 最新 revision 为基准 +1"
+        assert cached.state["revision"] == 1
+        assert r._snapshot_revision == 5
+        assert session.commits == 1
+
+    @pytest.mark.asyncio
+    async def test_matching_revision_through_identity_map_still_writes(self):
+        """缓存与 DB 一致时不能因为刷新而误判冲突。"""
+        cached = _row(revision=3)
+        fresh = _row(revision=3)
+        session = _IdentityMapSession(cached_row=cached, db_row=fresh)
+
+        r = _retriever_with()
+        r._snapshot_revision = 3
+
+        assert await save_snapshot(r, session) is True
+        assert fresh.state["revision"] == 4
+        assert session.commits == 1
+        assert session.rollbacks == 0
+
+    @pytest.mark.asyncio
+    async def test_row_lock_query_requests_populate_existing(self):
+        """行锁查询必须同时要求 populate_existing，否则锁内读的是缓存值。"""
+        from sqlalchemy.dialects import postgresql
+
+        session = _IdentityMapSession(cached_row=_row(revision=1), db_row=_row(revision=1))
+        r = _retriever_with()
+        r._snapshot_revision = 1
+        await save_snapshot(r, session)
+
+        stmt = session.statements[0]
+        assert session._options(stmt).get("populate_existing") is True
+        sql = str(stmt.compile(dialect=postgresql.dialect())).upper()
+        assert "FOR UPDATE" in sql
 
 
 # ── 3. 合并写入（update_chunks）──────────────────────

@@ -256,6 +256,15 @@ async def save_snapshot(
         if lock_clause is not None:
             stmt = lock_clause()
 
+        # 行锁只保证「拿到了这一行的锁」，不保证「读到锁内的最新值」：同一个 session
+        # 之前（典型路径 update_chunks → ensure_index → load_snapshot）已经把该行加载进
+        # identity map，select 会直接复用缓存对象、属性不会自动刷新，revision 仍是旧的，
+        # CAS 比对就会假通过并把别人的新快照覆盖掉。populate_existing 强制用本次查询
+        # 结果覆盖缓存对象（force=True 同样需要，否则会拿旧 revision 算 new_revision）。
+        refresh_options = getattr(stmt, "execution_options", None)
+        if refresh_options is not None:
+            stmt = refresh_options(populate_existing=True)
+
         existing = (await db.execute(stmt)).scalar_one_or_none()
 
         if existing is None:
