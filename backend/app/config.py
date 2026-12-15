@@ -41,6 +41,16 @@ class Settings(BaseSettings):
     llm_input_price_cny_per_million: float = 2.0
     llm_output_price_cny_per_million: float = 8.0
 
+    # === LLM 韧性（F09：超时 / 有限重试 / 进程内熔断）===
+    # 单位：秒。planner 与 critic 用默认超时；synthesizer 生成长文给更长，
+    # enhancer（改写 / HyDE）只是短文本，给更短，避免拖住检索主链路。
+    llm_timeout_seconds: float = 30.0
+    llm_synthesizer_timeout_seconds: float = 60.0
+    llm_enhancer_timeout_seconds: float = 15.0
+    llm_max_retries: int = 2                     # 单次调用内的 SDK 重试次数（有限重试）
+    llm_circuit_failure_threshold: int = 5       # 连续失败多少次后打开熔断器
+    llm_circuit_cooldown_seconds: float = 30.0   # 熔断冷却时长（秒），期满后放行一次探测
+
     # === Judge 模型 ===
     judge_model: str = "gpt-4o-mini"
     judge_base_url: str = "https://api.openai.com/v1"

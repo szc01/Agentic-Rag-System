@@ -1,15 +1,16 @@
 """Critic Agent：验证检索结果的信息充分性，决定是否补充检索"""
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from typing import Optional
 
 from langchain_core.messages import SystemMessage, HumanMessage
-from langchain_openai import ChatOpenAI
 
 from app.config import settings
 from app.services.agents.types import GraphState, CriticVerdict
+from app.services.llm import build_chat_model, guarded_ainvoke, record_llm_fallback
 from app.usage import record_llm_usage
 from app.security_guard import wrap_untrusted_document
 
@@ -64,12 +65,11 @@ class CriticAgent:
     """
 
     def __init__(self, confidence_threshold: float = 0.7):
-        self.llm = ChatOpenAI(
-            model=settings.llm_model,
+        # 统一走 build_chat_model：带超时 + 有限重试（测试仍可整体替换 self.llm）
+        self.llm = build_chat_model(
+            "critic",
             temperature=0.0,  # 审查要稳定、一致
             max_tokens=1024,
-            base_url=settings.openai_base_url,
-            api_key=settings.openai_api_key,
         )
         self.confidence_threshold = confidence_threshold
 
@@ -99,7 +99,25 @@ class CriticAgent:
             )),
         ]
 
-        response = await self.llm.ainvoke(messages)
+        try:
+            response = await guarded_ainvoke(self.llm, messages, role="critic")
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            # LLM 不可用 → 本轮不再补查，用已有片段继续生成。
+            # 语义是「跳过补充检索」而不是「信息充分」，所以置信度给低分 0.3。
+            reason = record_llm_fallback("critic", e)
+            logger.warning(f"Critic 降级（{reason}）：{type(e).__name__}: {e}")
+            return {
+                "critic_verdict": CriticVerdict(
+                    sufficient=True,
+                    confidence=0.3,
+                    suggested_queries=[],
+                    missing_aspects=[],
+                    reasoning="Critic 降级：LLM 不可用，跳过补充检索",
+                )
+            }
+
         record_llm_usage(response, settings.llm_model)
         raw_text = response.content.strip()
 

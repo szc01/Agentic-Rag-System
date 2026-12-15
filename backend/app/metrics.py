@@ -51,3 +51,11 @@ LLM_COST_CNY = Counter(
     "Estimated LLM cost in CNY",
     ["path"],
 )
+# F09：LLM 降级计数。label 必须低基数：
+#   role   ∈ planner / critic / synthesizer / enhancer
+#   reason ∈ circuit_open / timeout / error
+LLM_FALLBACKS = Counter(
+    "rag_llm_fallbacks_total",
+    "LLM fallback (degraded) events by role/reason",
+    ["role", "reason"],
+)

@@ -357,6 +357,21 @@ python scripts/eval_end_to_end.py --limit 66
 
 历史长度由 `HISTORY_MAX_MESSAGES` / `HISTORY_MAX_CHARS_PER_MESSAGE` / `HISTORY_MAX_TOTAL_CHARS` 三条上限约束：写回 checkpointer 前、注入 Planner/Synthesizer 前都会裁剪，避免长会话把状态与 prompt 撑爆。
 
+#### LLM 超时、重试、熔断与降级
+
+四个 Agent 的 `ChatOpenAI` 统一由 `app/services/llm.py` 的 `build_chat_model(role, ...)` 构造，并带上超时与有限重试（按已安装 langchain-openai 的实际字段 `request_timeout` / `max_retries`，会透传到底层 openai 客户端）：
+
+| 角色 | 超时配置 | 默认值 |
+|---|---|---|
+| planner / critic | `LLM_TIMEOUT_SECONDS` | 30s |
+| synthesizer | `LLM_SYNTHESIZER_TIMEOUT_SECONDS` | 60s |
+| enhancer（改写 / HyDE） | `LLM_ENHANCER_TIMEOUT_SECONDS` | 15s |
+
+- 重试次数 `LLM_MAX_RETRIES`（默认 2）是**单次调用内**的 SDK 重试，不做无限重试；
+- 连续失败达到 `LLM_CIRCUIT_FAILURE_THRESHOLD`（默认 5）后进程内熔断器打开，`LLM_CIRCUIT_COOLDOWN_SECONDS`（默认 30s）内直接短路、不再请求 LLM；冷却期满放行一次探测，成功即关闭，失败重新打开并重置计时；
+- 降级由各 Agent 决定（Planner 退回单条原始查询、Critic 跳过补充检索且置信度记 0.3、Synthesizer 用已检索片段生成抽取式答案并走同一套引用强校验），并计入 `rag_llm_fallbacks_total{role,reason}`（reason 仅 `circuit_open` / `timeout` / `error`）；
+- 流式只在**首个 token 推出之前**允许降级；已经推过 token 再失败会直接抛出，由 SSE `error` 事件处理，不会用 `done` 覆盖半截答案；`CitationValidationError` 永远不被当成 LLM 故障降级。
+
 ### PII、提示词注入与引用强校验
 
 - 文档入库前对手机号、身份证、邮箱、银行卡、API Key 等做脱敏，并记录 `pii_types`；

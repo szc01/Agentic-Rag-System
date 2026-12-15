@@ -10,6 +10,7 @@ Day 8 增量（对应报告 8.3 第一条展望）：
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -19,6 +20,7 @@ from langchain_core.messages import SystemMessage, HumanMessage
 from langchain_openai import ChatOpenAI
 
 from app.config import settings
+from app.services.llm import build_chat_model, guarded_ainvoke, record_llm_fallback
 from app.usage import record_llm_usage
 
 logger = logging.getLogger(__name__)
@@ -67,24 +69,27 @@ class QueryEnhancer:
     """查询改写 + HyDE 的统一入口。"""
 
     def __init__(self, llm: Optional[ChatOpenAI] = None):
-        self.llm = llm or ChatOpenAI(
-            model=settings.llm_model,
+        # 统一走 build_chat_model（enhancer 用更短超时）；显式注入的 llm 保持原样
+        self.llm = llm or build_chat_model(
+            "enhancer",
             temperature=0.0,
             max_tokens=512,
-            base_url=settings.openai_base_url,
-            api_key=settings.openai_api_key,
         )
 
     async def rewrite(self, query: str) -> list[str]:
         """把 query 改写为 2-3 个变体（不含原始 query）。
 
-        解析失败 / LLM 不可用时返回空列表（调用方回退为只用原始 query）。
+        解析失败 / LLM 不可用（含熔断打开）时返回空列表（调用方回退为只用原始 query）。
         """
         try:
-            resp = await self.llm.ainvoke([
-                SystemMessage(content=REWRITE_SYSTEM_PROMPT),
-                HumanMessage(content=REWRITE_USER_TEMPLATE.format(query=query)),
-            ])
+            resp = await guarded_ainvoke(
+                self.llm,
+                [
+                    SystemMessage(content=REWRITE_SYSTEM_PROMPT),
+                    HumanMessage(content=REWRITE_USER_TEMPLATE.format(query=query)),
+                ],
+                role="enhancer",
+            )
             record_llm_usage(resp, settings.llm_model)
             variants = _extract_json_array(resp.content or "")
             if variants:
@@ -98,21 +103,31 @@ class QueryEnhancer:
                     if len(out) >= 3:
                         break
                 return out
+        except asyncio.CancelledError:
+            raise
         except Exception as e:
-            logger.warning(f"查询改写失败，回退原始 query: {e}")
+            reason = record_llm_fallback("enhancer", e)
+            logger.warning(f"查询改写失败（{reason}），回退原始 query: {e}")
         return []
 
     async def hyde(self, query: str) -> str:
         """生成假设回答文档（HyDE）；失败返回空串。"""
         try:
-            resp = await self.llm.ainvoke([
-                SystemMessage(content=HYDE_SYSTEM_PROMPT),
-                HumanMessage(content=HYDE_USER_TEMPLATE.format(query=query)),
-            ])
+            resp = await guarded_ainvoke(
+                self.llm,
+                [
+                    SystemMessage(content=HYDE_SYSTEM_PROMPT),
+                    HumanMessage(content=HYDE_USER_TEMPLATE.format(query=query)),
+                ],
+                role="enhancer",
+            )
             record_llm_usage(resp, settings.llm_model)
             return (resp.content or "").strip()
+        except asyncio.CancelledError:
+            raise
         except Exception as e:
-            logger.warning(f"HyDE 生成失败: {e}")
+            reason = record_llm_fallback("enhancer", e)
+            logger.warning(f"HyDE 生成失败（{reason}）: {e}")
             return ""
 
 

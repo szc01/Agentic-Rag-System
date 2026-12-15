@@ -1,25 +1,42 @@
 """Synthesizer Agent：基于检索结果生成带引用的最终答案"""
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
 from typing import Optional
 
 from langchain_core.messages import SystemMessage, HumanMessage
-from langchain_openai import ChatOpenAI
 
 from app.config import settings
 from app.services.agents.types import GraphState, Citation, CriticVerdict
+from app.services.llm import (
+    build_chat_model,
+    guarded_ainvoke,
+    guarded_astream,
+    record_llm_fallback,
+)
 from app.security_guard import redact_pii, wrap_untrusted_document
 from app.usage import record_llm_usage
 from app.utils.citation import (
     NO_CITATION_ANSWER,
+    CitationValidationError,
     assert_citation_markers_in_range,
     enforce_citations,
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _strip_citation_markers(text: str) -> str:
+    """去掉片段原文里的 `[数字]` 标记。
+
+    降级答案是把原文直接拼进答案的：如果片段里自带 `[9]` 这类标记，
+    会让 enforce_citations / 增量校验把它当成越界引用而整体拒答。
+    """
+    return re.sub(r"\[\s*\d+\s*\]", "", text or "")
+
 
 # ── Prompt 模板 ────────────────────────────────
 SYNTHESIZER_SYSTEM_PROMPT = """你是一个专业的知识问答助手。你的任务是基于检索到的文档片段，生成准确、有引用来源的回答。
@@ -109,13 +126,12 @@ class SynthesizerAgent:
     """
 
     def __init__(self):
-        self.llm = ChatOpenAI(
-            model=settings.llm_model,
+        # 统一走 build_chat_model：带超时（synthesizer 用更长）+ 有限重试
+        self.llm = build_chat_model(
+            "synthesizer",
             temperature=0.2,  # 综合时允许少量创造性但要可控
             max_tokens=4096,
             stream_usage=True,
-            base_url=settings.openai_base_url,
-            api_key=settings.openai_api_key,
         )
 
     async def synthesize(self, state: GraphState) -> dict:
@@ -155,7 +171,15 @@ class SynthesizerAgent:
             )),
         ]
 
-        response = await self.llm.ainvoke(messages)
+        try:
+            response = await guarded_ainvoke(self.llm, messages, role="synthesizer")
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            reason = record_llm_fallback("synthesizer", e)
+            logger.warning(f"Synthesizer 降级（{reason}）：{type(e).__name__}: {e}")
+            return self._fallback_result(chunks)
+
         record_llm_usage(response, settings.llm_model)
         raw_answer = response.content.strip()
 
@@ -214,7 +238,15 @@ class SynthesizerAgent:
             )),
         ]
 
-        response = await self.llm.ainvoke(messages)
+        try:
+            response = await guarded_ainvoke(self.llm, messages, role="synthesizer")
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            reason = record_llm_fallback("synthesizer", e)
+            logger.warning(f"Synthesizer(report) 降级（{reason}）：{type(e).__name__}: {e}")
+            return self._fallback_report_result(topic, chunks)
+
         record_llm_usage(response, settings.llm_model)
         raw_report = response.content.strip()
 
@@ -278,17 +310,43 @@ class SynthesizerAgent:
 
         parts: list[str] = []
         buffer = ""
-        async for chunk in self.llm.astream(messages):
-            record_llm_usage(chunk, settings.llm_model)
-            token = self._chunk_to_text(chunk)
-            if token:
+        emitted = False
+        try:
+            async for chunk in guarded_astream(self.llm, messages, role="synthesizer"):
+                record_llm_usage(chunk, settings.llm_model)
+                token = self._chunk_to_text(chunk)
+                if not token:
+                    continue
                 # 先并入累计文本再校验，然后才 yield：越界编号在推出前就抛
                 # CitationValidationError；用累计文本而非单 token，是为了接住
                 # "[" + "9]" 这种被切到两个 chunk 里的标记。
                 parts.append(token)
                 buffer += token
                 assert_citation_markers_in_range(buffer, len(chunks))
+                emitted = True
                 yield ("token", token)
+        except CitationValidationError:
+            # 引用越界是**本系统自己的校验失败**，不是 LLM 故障：必须原样抛出，
+            # 交给 SSE error 事件处理；绝不能降级成抽取式答案把越界标记洗掉。
+            raise
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            if emitted:
+                # 已经推过至少一个 token：半截答案不能被 done 覆盖，直接抛出，
+                # 由 /chat/stream 的 error 事件 + 前端 turn.error 处理。
+                logger.warning(
+                    f"Synthesizer(stream) 已输出 token 后失败，不降级：{type(e).__name__}: {e}"
+                )
+                raise
+            reason = record_llm_fallback("synthesizer", e)
+            logger.warning(f"Synthesizer(stream) 首 token 前降级（{reason}）：{type(e).__name__}: {e}")
+            fallback = self._fallback_result(chunks)
+            # 与正常流同一口径：降级文本也必须先过增量引用校验再推出
+            assert_citation_markers_in_range(fallback["answer"], len(chunks))
+            yield ("token", fallback["answer"])
+            yield ("result", fallback)
+            return
 
         raw_answer = buffer.strip()
         raw_answer = redact_pii(raw_answer).text
@@ -314,6 +372,104 @@ class SynthesizerAgent:
             "confidence_score": confidence,
             "citation_valid": valid,
         })
+
+    # ── F09：LLM 不可用时的抽取式降级 ──────────────
+    def _fallback_answer_text(self, chunks: list[dict]) -> str:
+        """把已检索片段直接抽成带合法 [n] 标记的降级答案（不编造、不调 LLM）。"""
+        lines = ["（LLM 不可用，以下内容直接抽取自本次检索到的片段）", ""]
+        for i, ch in enumerate(chunks, start=1):
+            title = ch.get("document_title") or "未知文档"
+            snippet = _strip_citation_markers(
+                (ch.get("content") or "").strip().replace("\n", " ")
+            )
+            lines.append(f"- [{i}] 《{title}》：{snippet[:200]}")
+        return "\n".join(lines)
+
+    def _fallback_report_text(self, topic: str, chunks: list[dict]) -> str:
+        """最小 Markdown 报告：五个固定章节 + 参考文献，编号与正文 [n] 一致。"""
+        sections = ["背景", "现状", "技术方案", "案例", "趋势"]
+        buckets: dict[str, list[str]] = {s: [] for s in sections}
+        for i, ch in enumerate(chunks, start=1):
+            title = ch.get("document_title") or "未知文档"
+            snippet = _strip_citation_markers(
+                (ch.get("content") or "").strip().replace("\n", " ")
+            )
+            buckets[sections[(i - 1) % len(sections)]].append(
+                f"- [{i}] 《{title}》：{snippet[:200]}"
+            )
+
+        lines = [
+            f"# {topic}",
+            "",
+            "> LLM 不可用，以下为基于本次检索片段的抽取式降级报告。",
+            "",
+        ]
+        for s in sections:
+            lines.append(f"## {s}")
+            lines.extend(buckets[s] or ["（暂无对应片段）"])
+            lines.append("")
+
+        lines.append("## 参考文献")
+        for i, ch in enumerate(chunks, start=1):
+            title = ch.get("document_title") or "未知文档"
+            lines.append(f"[{i}] 《{title}》")
+        return "\n".join(lines)
+
+    def _fallback_result(self, chunks: list[dict]) -> dict:
+        """同步降级结果：有片段 → 带 [n] 引用、confidence 0.3；无片段 → 无来源拒答。"""
+        if not chunks:
+            return {
+                "answer": NO_CITATION_ANSWER,
+                "citations": [],
+                "confidence_score": 0.0,
+                "citation_valid": False,
+            }
+
+        raw = self._fallback_answer_text(chunks)
+        citations = self._extract_inline_citations(raw, chunks)
+        text = redact_pii(raw).text
+        answer, citation_dicts, valid = enforce_citations(text, citations, chunks)
+        if not valid:
+            return {
+                "answer": NO_CITATION_ANSWER,
+                "citations": [],
+                "confidence_score": 0.0,
+                "citation_valid": False,
+            }
+        return {
+            "answer": answer,
+            "citations": self._citation_dicts_to_objects(citation_dicts),
+            "confidence_score": 0.3,
+            "citation_valid": True,
+        }
+
+    def _fallback_report_result(self, topic: str, chunks: list[dict]) -> dict:
+        """报告模式降级结果（口径同 _fallback_result）。"""
+        if not chunks:
+            return {
+                "answer": NO_CITATION_ANSWER,
+                "citations": [],
+                "confidence_score": 0.0,
+                "citation_valid": False,
+            }
+
+        raw = self._fallback_report_text(topic, chunks)
+        citations = self._extract_inline_citations(raw, chunks)
+        text = redact_pii(raw).text
+        report, citation_dicts, valid = enforce_citations(text, citations, chunks)
+        if not valid:
+            return {
+                "answer": NO_CITATION_ANSWER,
+                "citations": [],
+                "confidence_score": 0.0,
+                "citation_valid": False,
+            }
+        return {
+            "answer": report,
+            "citations": self._citation_dicts_to_objects(citation_dicts),
+            "confidence_score": 0.3,
+            "citation_valid": True,
+        }
 
     @staticmethod
     def _chunk_to_text(chunk) -> str:

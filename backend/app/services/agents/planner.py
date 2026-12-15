@@ -1,15 +1,16 @@
 """Planner Agent：将复杂问题分解为子查询列表"""
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from typing import Optional
 
 from langchain_core.messages import SystemMessage, HumanMessage
-from langchain_openai import ChatOpenAI
 
 from app.config import settings
 from app.services.agents.types import SubQuery, GraphState
+from app.services.llm import build_chat_model, guarded_ainvoke, record_llm_fallback
 from app.usage import record_llm_usage
 
 logger = logging.getLogger(__name__)
@@ -51,12 +52,11 @@ class PlannerAgent:
     """
 
     def __init__(self):
-        self.llm = ChatOpenAI(
-            model=settings.llm_model,
+        # 统一走 build_chat_model：带超时 + 有限重试（测试仍可整体替换 self.llm）
+        self.llm = build_chat_model(
+            "planner",
             temperature=0.0,  # 分解要稳定、确定
             max_tokens=1024,
-            base_url=settings.openai_base_url,
-            api_key=settings.openai_api_key,
         )
 
     async def plan(
@@ -93,7 +93,17 @@ class PlannerAgent:
             )),
         ]
 
-        response = await self.llm.ainvoke(messages)
+        try:
+            response = await guarded_ainvoke(self.llm, messages, role="planner")
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            # LLM 不可用（超时 / 连接错误 / 熔断打开）→ 降级为「原样查一次」，
+            # 不能让整条问答变成 500。
+            reason = record_llm_fallback("planner", e)
+            logger.warning(f"Planner 降级（{reason}）：{type(e).__name__}: {e}")
+            return [SubQuery(query=question, rationale="Planner 降级：LLM 不可用")]
+
         record_llm_usage(response, settings.llm_model)
         raw_text = response.content.strip()
 

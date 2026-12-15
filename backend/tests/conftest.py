@@ -46,6 +46,19 @@ def restore_app_state():
     settings.auth_enabled = original_auth
 
 
+@pytest.fixture(autouse=True)
+def reset_llm_circuit_breaker():
+    """F09：熔断器是**进程内单例**，必须逐用例复位。
+
+    否则「某个用例先把熔断打开」会让后续用例一进来就被短路，结果取决于用例顺序。
+    """
+    from app.services.llm import llm_circuit_breaker
+
+    llm_circuit_breaker.reset()
+    yield
+    llm_circuit_breaker.reset()
+
+
 @pytest.fixture
 def fake_db():
     """覆盖 get_db：所有查询恒返回指定用户（默认 None），使测试不依赖 Postgres。
