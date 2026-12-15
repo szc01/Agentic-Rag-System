@@ -1,0 +1,63 @@
+# 运行期直接依赖清单（F30）
+#
+# 生成锁定文件：
+#   uv pip compile requirements.in --python-version 3.10 --python-platform linux \
+#       --extra-index-url https://download.pytorch.org/whl/cpu \
+#       --generate-hashes -o requirements.txt
+#
+# 目标运行环境：Linux x86_64 / CPython 3.10（Docker 与 CI 共用 requirements.txt）。
+# torch 固定为 PyTorch CPU 索引上的 +cpu 本地版本，镜像内必须满足 torch.version.cuda is None。
+
+# === Web 框架 ===
+fastapi
+uvicorn[standard]
+python-multipart
+sse-starlette
+
+# === 数据库 ===
+sqlalchemy[asyncio]
+asyncpg
+alembic
+pgvector
+psycopg2-binary
+
+# === Redis ===
+redis
+
+# === LLM / Agent 编排 ===
+langchain
+langchain-openai
+langgraph
+
+# === Embedding / Reranker（本地模型，CPU-only）===
+sentence-transformers
+torch==2.14.0+cpu
+
+# === 文档解析 ===
+pdfplumber
+python-docx
+beautifulsoup4
+lxml
+jieba
+
+# === 配置管理 ===
+pydantic
+pydantic-settings
+
+# === 鉴权 ===
+python-jose[cryptography]
+bcrypt
+
+# === MCP（工具集成标准接口）===
+mcp
+
+# === 工具 ===
+httpx
+python-dotenv
+aiofiles
+
+# === 报告导出 ===
+markdown
+
+# === 可观测性 ===
+prometheus-client

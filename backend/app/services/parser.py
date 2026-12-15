@@ -103,7 +103,7 @@ class DocumentParser:
       - PDF  → pdfplumber（保留版面、表格）
       - Word → python-docx（段落 + 表格）
       - Markdown → 直接读取
-      - HTML  → html2text / BeautifulSoup
+      - HTML  → BeautifulSoup（html2text 已移除）
       - TXT   → 直接读取
     
     输出：Generator[ParsedBlock]，每个 block 是一个语义单元（段落/表格/标题）。

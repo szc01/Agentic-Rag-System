@@ -1,4 +1,22 @@
-# 开发期质量工具（运行期依赖仍由 requirements.txt 管理，版本不锁死）
+# 开发/评测工具（精确版本，F30）。运行期依赖见 requirements.txt。
+#
+# 安装：
+#   pip install -r requirements.txt -r requirements-dev.txt
+#
+# 说明：
+#   - 测试工具不再混在运行期 requirements.txt 中；
+#   - ragas / datasets / langchain-community 仅评测脚本使用；
+#   - rank-bm25 仅 backend/scripts/eval_tokenizer.py 使用。
+
 ruff==0.8.4
 mypy==1.13.0
 pre-commit==4.0.1
+
+pytest==9.1.1
+pytest-asyncio==1.4.0
+pytest-cov==7.1.0
+
+ragas==0.3.1
+datasets==5.0.1
+langchain-community==0.4.2
+rank-bm25==0.2.2

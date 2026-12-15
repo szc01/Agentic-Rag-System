@@ -12,7 +12,7 @@
 | 端到端 QA | 66 条：正确率 **100%**、引用校验通过率 **100%**、P50 **5.35s**、平均成本 **¥0.0166/次**（本次关闭 Reranker） |
 | 性能治理 | Reranker 超时降级使 P99 从 3.13s → **1.63s**；BM25 快照冷启动提速 **~70×**（838ms→25ms） |
 | 安全隔离 | 租户/所有者过滤覆盖文档、BM25、向量检索、反馈、报告与看板；PII 脱敏与注入检测 |
-| 测试覆盖 | **843** 个 pytest 用例（含权限隔离、PII、注入、引用伪造、任务重试、元数据过滤、MCP 端到端） |
+| 测试覆盖 | **857** 个 pytest 用例（含权限隔离、PII、注入、引用伪造、任务重试、元数据过滤、MCP 端到端） |
 | 评测体系 | **110** 条检索题 + **66** 条端到端 QA + 切分策略对比 + RAGAS + 性能基准 |
 
 ## 技术栈
@@ -138,7 +138,10 @@ docker compose up -d --build
 docker compose up -d postgres redis
 python -m venv .venv
 # Windows: .venv\Scripts\activate   |   macOS/Linux: source .venv/bin/activate
-pip install -r requirements.txt
+# requirements.txt 面向 Linux x86_64 / CPython 3.11（Docker/CI 同源，带 hash）：
+pip install --require-hashes -r requirements.txt
+# 原生 Windows 10/11 或非 3.11 环境请用 WSL/Docker，或按 requirements.in
+# 生成当前平台锁；不要直接把 Linux 锁文件装到 Windows。
 ```
 
 > 若本机连不上 huggingface.co，设置镜像：`export HF_ENDPOINT=https://hf-mirror.com`。首次运行自动下载 BGE Embedding 与 Reranker（合计约 2.3GB）。
@@ -186,7 +189,7 @@ pip install -r requirements.txt -r requirements-dev.txt   # ruff / mypy / pre-co
 ruff check backend/app backend/tests backend/scripts      # 当前 0 error
 python -m mypy                                            # 只检查 pyproject.toml 固定范围
 pre-commit install && pre-commit run --all-files
-cd backend && python -m pytest tests/ -q                  # 843 passed
+cd backend && python -m pytest tests/ -q                  # 857 passed
 ```
 
 - **Ruff**：`target-version = "py310"`（本地 3.10，Docker/CI 3.11），启用
@@ -200,12 +203,34 @@ cd backend && python -m pytest tests/ -q                  # 843 passed
 - **Pre-commit**：ruff（`--fix`）+ `end-of-file-fixer` / `trailing-whitespace` /
   `check-yaml`，另加与 CI 同命令的本地 mypy hook；hook 版本固定在
   `.pre-commit-config.yaml`。
-- **CI**：`.github/workflows/ci.yml` 在 push / PR 上跑 Python 3.11（与
-  `backend/Dockerfile` 的 `python:3.11-slim` 对齐），先装 CPU 版 torch，再装
-  `requirements.txt` + `requirements-dev.txt`，依次执行 ruff → mypy → pytest。
+- **CI**：`.github/workflows/ci.yml` 在 push / PR 上跑 Python **3.11.9**（与
+  `backend/Dockerfile` 的 `python:3.11.9-slim-bookworm` 对齐），先
+  `pip install --require-hashes -r requirements.txt`，再装 `requirements-dev.txt`，
+  执行 `pip check` 与 CPU-only torch 断言，最后 ruff → mypy → pytest。
   仓库不提供 `.env`，测试使用假 session / 假模型，不需要外部 PostgreSQL 或 Redis。
 - 本轮只做了本地 `yaml.safe_load` 校验与同命令实跑，**未在 GitHub 上实际触发
   流水线**。
+
+### 依赖锁定与镜像（F30）
+
+- `requirements.in`：运行期直接依赖（人类可读），**不含**评分/测试工具。
+- `requirements.txt`：面向 **CPython 3.11 / Linux x86_64** 的完整传递闭包，
+  所有包精确 `==` 并带 sha256；`torch==2.14.0+cpu`，不含 `nvidia-*` / `triton`。
+  Docker 与 CI 都只装这一份，并用 `--require-hashes` 校验。
+- `requirements-dev.txt`：ruff / mypy / pytest / ragas / datasets 等开发与评测依赖，
+  同样精确固定版本；不在运行镜像中安装。
+- `backend/Dockerfile`：`python:3.11.9-slim-bookworm` 两阶段构建。builder 装
+  `build-essential` 并 `pip install --require-hashes`、`pip check`、断言
+  `torch.version.cuda is None`；runtime 不保留编译器，只装 Chromium/字体/GL 运行库，
+  以 UID/GID **10001** 的 `app` 用户运行，并预先把 `/app`、`/data/uploads`、
+  `/models/huggingface`、`/tmp/rag-chrome` chown 给该用户。
+- `.dockerignore` 排除 `.env` / `backend/.env`、上传目录、模型缓存、`.github`、
+  `.mypy_cache`、`.ruff_cache`、日志等，避免把密钥与运行数据打进构建上下文。
+- Compose 的 `uploads`、`hf_cache` 是命名卷，首次创建会继承镜像目录属主；若改成
+  bind mount，需要在宿主机 `chown -R 10001:10001` 对应目录。
+- 静态回归：`backend/tests/test_packaging.py`（14 条）检查锁文件精度、被移除依赖、
+  Dockerfile 多阶段/非 root/无编译器、`.dockerignore` 与 CI 同源锁。镜像构建命令：
+  `docker compose build app`（需本机 Docker daemon；本轮未实际构建镜像）。
 
 ---
 
