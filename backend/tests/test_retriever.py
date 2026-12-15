@@ -1,6 +1,6 @@
 """混合检索器测试"""
 import pytest
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, patch
 from app.services.retriever import HybridRetriever, RetrievalResult
 
 
@@ -171,7 +171,7 @@ class TestHybridRetriever:
         """mode="bm25" 应只走 BM25，不调用向量检索"""
         expected = [RetrievalResult(chunk_id=1, content="x", final_score=2.0)]
         self.retriever._index_built = True
-        with patch.object(self.retriever, "ensure_index", new_callable=AsyncMock) as m_ensure, \
+        with patch.object(self.retriever, "ensure_index", new_callable=AsyncMock), \
              patch.object(self.retriever, "_bm25_search", return_value=[(1, 2.0)]) as m_bm25, \
              patch.object(self.retriever, "_vector_search", new_callable=AsyncMock) as m_vec, \
              patch.object(self.retriever, "_hydrate_results", new_callable=AsyncMock, return_value=expected) as m_hydrate:
@@ -192,7 +192,7 @@ class TestHybridRetriever:
         """mode="vector" 应只走向量检索，不调用 BM25"""
         expected = [RetrievalResult(chunk_id=1, content="x", final_score=0.9)]
         self.retriever._index_built = True
-        with patch.object(self.retriever, "ensure_index", new_callable=AsyncMock) as m_ensure, \
+        with patch.object(self.retriever, "ensure_index", new_callable=AsyncMock), \
              patch.object(self.retriever, "_bm25_search", return_value=[(1, 2.0)]) as m_bm25, \
              patch.object(self.retriever, "_vector_search", new_callable=AsyncMock, return_value=[(1, 0.85)]) as m_vec, \
              patch.object(self.retriever, "_hydrate_results", new_callable=AsyncMock, return_value=expected) as m_hydrate:

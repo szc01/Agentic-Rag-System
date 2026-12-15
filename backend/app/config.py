@@ -3,7 +3,6 @@
   1. backend/.env（与 app/ 同级，开发期常用）
   2. 项目根目录的 .env（容器/Docker 部署常用）
 """
-import os
 import sys
 from pathlib import Path
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -234,4 +233,4 @@ _env_used = _find_env_file()
 if _env_used:
     print(f"[config] 加载环境变量: {_env_used}", file=sys.stderr)
 else:
-    print(f"[config] ⚠️ 未找到 .env 文件，将使用系统环境变量或默认值", file=sys.stderr)
+    print("[config] ⚠️ 未找到 .env 文件，将使用系统环境变量或默认值", file=sys.stderr)

@@ -9,7 +9,7 @@ from typing import Optional
 from langchain_core.messages import SystemMessage, HumanMessage
 
 from app.config import settings
-from app.services.agents.types import SubQuery, GraphState
+from app.services.agents.types import SubQuery
 from app.services.llm import build_chat_model, guarded_ainvoke, record_llm_fallback
 from app.usage import record_llm_usage
 

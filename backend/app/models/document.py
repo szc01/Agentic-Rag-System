@@ -1,10 +1,14 @@
 """文档 ORM 模型"""
-from sqlalchemy import String, Text, DateTime, Integer, Boolean, ForeignKey
+from sqlalchemy import String, Text, DateTime, Integer, ForeignKey
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.sql import func
-from pgvector.sqlalchemy import Vector
 
 from app.database import Base
+
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:  # 仅类型检查时导入，避免 ORM 模型循环引用
+    from app.models.chunk import Chunk
 
 
 class Document(Base):

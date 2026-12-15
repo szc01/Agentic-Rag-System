@@ -12,7 +12,7 @@
 | 端到端 QA | 66 条：正确率 **100%**、引用校验通过率 **100%**、P50 **5.35s**、平均成本 **¥0.0166/次**（本次关闭 Reranker） |
 | 性能治理 | Reranker 超时降级使 P99 从 3.13s → **1.63s**；BM25 快照冷启动提速 **~70×**（838ms→25ms） |
 | 安全隔离 | 租户/所有者过滤覆盖文档、BM25、向量检索、反馈、报告与看板；PII 脱敏与注入检测 |
-| 测试覆盖 | **570** 个 pytest 用例（含权限隔离、PII、注入、引用伪造、任务重试、MCP 端到端） |
+| 测试覆盖 | **748** 个 pytest 用例（含权限隔离、PII、注入、引用伪造、任务重试、MCP 端到端） |
 | 评测体系 | **110** 条检索题 + **66** 条端到端 QA + 切分策略对比 + RAGAS + 性能基准 |
 
 ## 技术栈
@@ -31,7 +31,7 @@
 
 - **工具集成安全隔离**：MCP 端点加 ASGI 鉴权中间件（复用业务侧令牌校验），会话 ID 加调用方归属前缀实现物理隔离；核心能力以标准 MCP 工具暴露（Streamable HTTP + stdio 双通道），外部 Agent 可发现并调用。
 
-- **可量化评测体系**：自建 110 条检索题 + 66 条端到端 QA，执行四组消融、切分策略对比、RAGAS、答案正确率、引用准确率、延迟和成本评测；570 个 pytest 用例覆盖检索降级、流式事件、权限隔离、PII、注入与 MCP 工具。
+- **可量化评测体系**：自建 110 条检索题 + 66 条端到端 QA，执行四组消融、切分策略对比、RAGAS、答案正确率、引用准确率、延迟和成本评测；748 个 pytest 用例覆盖检索降级、流式事件、权限隔离、PII、注入与 MCP 工具。
 
 - **租户/所有者数据隔离**：`tenant_id + owner_id` 下推到文档 CRUD、BM25 候选、pgvector WHERE、引用回填、反馈、报告和看板；用户 B 无法搜索、删除或反馈用户 A 的文档。
 
@@ -177,6 +177,35 @@ python -m uvicorn app:app --port 8000
 `/api/ready` 会实际检查数据库连接。
 
 > 模型已缓存时可用离线模式：`HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 python -m uvicorn app:app --port 8000`
+
+### 开发与质量检查
+
+```bash
+# 在仓库根目录执行
+pip install -r requirements.txt -r requirements-dev.txt   # ruff / mypy / pre-commit
+ruff check backend/app backend/tests backend/scripts      # 当前 0 error
+python -m mypy                                            # 只检查 pyproject.toml 固定范围
+pre-commit install && pre-commit run --all-files
+cd backend && python -m pytest tests/ -q                  # 748 passed
+```
+
+- **Ruff**：`target-version = "py310"`（本地 3.10，Docker/CI 3.11），启用
+  `E4/E7/E9/F`；`backend/app`、`backend/tests`、`backend/scripts` 三个目录当前
+  0 error，没有用 per-file ignore，也没有大面积 `# noqa`。
+- **Mypy**：`ignore_missing_imports = true`，固定渐进范围
+  `backend/app/access.py`、`backend/app/utils/`、`backend/app/services/evidence.py`、
+  `backend/app/thread_ids.py`；`follow_imports = "skip"` 让报告只聚焦显式范围。
+  全 `backend/app` 仍有约 30 个历史类型错误，后续逐步扩大，不在本轮堆
+  `# type: ignore`。
+- **Pre-commit**：ruff（`--fix`）+ `end-of-file-fixer` / `trailing-whitespace` /
+  `check-yaml`，另加与 CI 同命令的本地 mypy hook；hook 版本固定在
+  `.pre-commit-config.yaml`。
+- **CI**：`.github/workflows/ci.yml` 在 push / PR 上跑 Python 3.11（与
+  `backend/Dockerfile` 的 `python:3.11-slim` 对齐），先装 CPU 版 torch，再装
+  `requirements.txt` + `requirements-dev.txt`，依次执行 ruff → mypy → pytest。
+  仓库不提供 `.env`，测试使用假 session / 假模型，不需要外部 PostgreSQL 或 Redis。
+- 本轮只做了本地 `yaml.safe_load` 校验与同命令实跑，**未在 GitHub 上实际触发
+  流水线**。
 
 ---
 
@@ -531,8 +560,8 @@ Critic 摘要展示条数同样来自配置 `CRITIC_MAX_CHUNKS`（默认 20）�
 
 ```bash
 cd backend
-../.venv/Scripts/python.exe -m pytest tests/ -q                   # 570 passed
-../.venv/Scripts/python.exe -m pytest tests/ -q -m "not subprocess"  # 566 passed, 4 deselected
+../.venv/Scripts/python.exe -m pytest tests/ -q                   # 748 passed
+../.venv/Scripts/python.exe -m pytest tests/ -q -m "not subprocess"  # 744 passed, 4 deselected
 ```
 
 4 个 subprocess 用例启动真实子进程验证 stdio 协议握手、无 RuntimeWarning、客户端实际收到的错误文案。
@@ -576,7 +605,7 @@ agentic-rag-system/
 │   ├── alembic/                 # 版本化迁移
 │   ├── scripts/                 # retrieval / ragas / end-to-end / chunking / benchmark
 │   ├── static/                  # 前端 SPA
-│   ├── tests/                   # 570 pytest 用例
+│   ├── tests/                   # 748 pytest 用例
 │   └── output/                  # 评测结果
 ├── backend/Dockerfile           # 应用镜像
 ├── monitoring/                  # Prometheus / Alertmanager

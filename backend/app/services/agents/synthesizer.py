@@ -24,7 +24,6 @@ from app.utils.citation import (
     CITATION_CHUNK_CONTENT_LIMIT,
     INSUFFICIENT_EVIDENCE_ANSWER,
     NO_CITATION_ANSWER,
-    CitationValidationError,
     as_optional_int,
     assert_citation_markers_in_range,
     citation_page_num,

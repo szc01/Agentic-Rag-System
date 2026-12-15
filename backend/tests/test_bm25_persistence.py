@@ -7,11 +7,8 @@
 - retriever 集成: ensure_index 优先走 snapshot / fallback 全量重建 + 落盘
                   add_chunks / remove_chunks 触发 save_snapshot
 """
-import asyncio
-import json
 import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
-from datetime import datetime
 
 from app.services.bm25_persistence import (
     BM25Snapshot,

@@ -8,7 +8,6 @@ from sqlalchemy.dialects import postgresql
 from sqlalchemy import select
 
 from app.access import AccessScope
-from app.models.chunk import Chunk
 from app.models.document import Document
 from app.models.query_log import QueryLog
 from app.security_guard import (

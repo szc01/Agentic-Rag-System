@@ -1,7 +1,6 @@
 """多轮对话历史：脱敏清洗、裁剪、格式化"""
 from __future__ import annotations
 
-from typing import Optional
 from app.security_guard import detect_prompt_injection, redact_pii
 
 

@@ -142,7 +142,7 @@ async def load_snapshot(db: AsyncSession) -> Optional[BM25Snapshot]:
             for cid, fdict in state["chunk_freqs"].items()
         }
         doc_lengths: dict[int, int] = {
-            int(cid): int(l) for cid, l in state["doc_lengths"].items()
+            int(cid): int(length) for cid, length in state["doc_lengths"].items()
         }
         doc_freq: dict[str, int] = {
             t: int(df) for t, df in state["doc_freq"].items()
@@ -234,7 +234,7 @@ async def save_snapshot(
         },
         # chunk -> token 数
         "doc_lengths": {
-            str(cid): int(l) for cid, l in doc_lengths.items()
+            str(cid): int(length) for cid, length in doc_lengths.items()
         },
         # term -> 含该词的 chunk 数
         "doc_freq": {t: int(df) for t, df in doc_freq.items()},

@@ -6,7 +6,7 @@
 """
 import uvicorn
 
-from app import app  # FastAPI 实例定义在 app/__init__.py
+from app import app  # noqa: F401  # uvicorn "app.main:app" 依赖该模块属性
 
 if __name__ == "__main__":
     uvicorn.run(

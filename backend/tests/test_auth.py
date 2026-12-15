@@ -16,8 +16,6 @@ from fastapi import HTTPException
 from fastapi.security import HTTPAuthorizationCredentials
 
 from app import settings
-from app.api.auth import reset_login_rate_limits
-from app.models.user import User
 from app.security import (
     create_access_token,
     decode_token,

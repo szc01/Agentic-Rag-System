@@ -326,7 +326,7 @@ class DocumentChunker:
         """按空行/换行分割为段落"""
         # 先按双换行（段落边界）分割
         raw_paragraphs = re.split(r"\n\s*\n", text)
-        paragraphs = []
+        paragraphs: list[str] = []
         for p in raw_paragraphs:
             p = p.strip()
             if not p:

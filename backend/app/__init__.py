@@ -196,7 +196,7 @@ def create_app() -> FastAPI:
         try:
             async with AsyncSessionLocal() as session:
                 await session.execute(text("SELECT 1"))
-        except Exception as exc:
+        except Exception:
             logger.exception("readiness database check failed")
             return JSONResponse(
                 status_code=503,

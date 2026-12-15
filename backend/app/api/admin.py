@@ -11,11 +11,9 @@
   documents 后按本租户过滤——IngestionJob 自己没有 tenant 列，漏掉这一步
   就等于让 A 租户重启恢复时把 B 租户的任务一起重跑。
 """
-from datetime import datetime, timezone
 import logging
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.access import DEFAULT_TENANT_ID

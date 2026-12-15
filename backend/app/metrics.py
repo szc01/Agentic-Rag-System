@@ -1,8 +1,16 @@
 """Prometheus metrics for API, retrieval, ingestion and LLM cost."""
 from __future__ import annotations
 
+from typing import Any
+
+Counter: Any
+Histogram: Any
+
 try:
-    from prometheus_client import Counter, Histogram
+    from prometheus_client import Counter as _PromCounter, Histogram as _PromHistogram
+
+    Counter = _PromCounter
+    Histogram = _PromHistogram
 except ImportError:  # Local dev before `pip install -r requirements.txt`
     class _Metric:
         def labels(self, *args, **kwargs):
@@ -14,11 +22,14 @@ except ImportError:  # Local dev before `pip install -r requirements.txt`
         def observe(self, *args, **kwargs):
             return None
 
-    def Counter(*args, **kwargs):
+    def _fallback_counter(*args, **kwargs):
         return _Metric()
 
-    def Histogram(*args, **kwargs):
+    def _fallback_histogram(*args, **kwargs):
         return _Metric()
+
+    Counter = _fallback_counter
+    Histogram = _fallback_histogram
 
 HTTP_REQUESTS = Counter(
     "rag_http_requests_total",

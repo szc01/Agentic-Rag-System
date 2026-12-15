@@ -184,8 +184,6 @@ async def main() -> int:
     # Day 9 Task 4: 确保 bm25_index_state 等表存在（脚本独立运行，不走应用 lifespan）
     await ensure_schema()
 
-    from sqlalchemy import select
-    from app.models.chunk import Chunk
     from app.services.retriever import HybridRetriever
     from app.services.embedding import embedding_service
     from scripts.eval_data import EVAL_ITEMS
