@@ -85,12 +85,14 @@ async def _do_search(
 ) -> dict:
     """执行检索（agentic 或单轮），返回统一结构字典。"""
     if use_agentic:
+        # F12：top_k 不只服务单轮检索，Agentic 路径也一路传到每轮 retrieval state
         return await run_agentic_query(
             q,
             db,
             history=history,
             thread_id=thread_id,
             access_scope=access_scope,
+            top_k=top_k,
         )
     return await _single_round_search(q, top_k, db, access_scope=access_scope)
 
@@ -334,6 +336,7 @@ async def _stream_search(
                     history=history,
                     thread_id=thread_id,
                     access_scope=access_scope,
+                    top_k=top_k,
                 ):
                     if evt["type"] == "status":
                         yield ("retrieval", json.dumps(evt, ensure_ascii=False))

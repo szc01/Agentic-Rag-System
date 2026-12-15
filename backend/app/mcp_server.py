@@ -170,15 +170,18 @@ async def hybrid_search(
     description=(
         "用 Planner→Retrieval→Critic→Synthesizer 四智能体编排回答自然语言问题："
         "自动拆解子查询、信息不足时 Critic 自动补查、最终生成带 [n] 引用的答案与置信度。"
+        "top_k 控制每个子查询的检索条数（1-20，缺省 5）。"
         "适合复杂、需要多角度信息的问题。"
     ),
 )
 async def agentic_search(
     question: str,
     thread_id: str | None = None,
+    top_k: int = 5,
     ctx: Context | None = None,
 ) -> str:
-    """Agentic 问答工具：question 为自然语言问题，thread_id 可选（传入可跨轮恢复会话）。
+    """Agentic 问答工具：question 为自然语言问题，thread_id 可选（传入可跨轮恢复会话），
+    top_k 为每个子查询的检索条数（1-20，缺省 5）。
 
     thread_id 只做格式校验后**原样**传给 graph；「租户 + 用户」命名空间由
     app/thread_ids.py 在 checkpointer 写入处统一拼接（REST 走的是同一套规则）。
@@ -196,6 +199,8 @@ async def agentic_search(
         except ValueError as exc:
             # 必须是 ToolError：ValueError 会被 SDK 当成 crash，提示传不到模型手里
             raise ToolError(str(exc)) from exc
+    # F12：与 hybrid_search 同一套钳制口径（1-20）
+    top_k = max(1, min(int(top_k), 20))
 
     async with AsyncSessionLocal() as db:
         scope = await _caller_scope(ctx, db)
@@ -204,6 +209,7 @@ async def agentic_search(
             db,
             thread_id=thread_id,
             access_scope=scope,
+            top_k=top_k,
         )
 
     answer = result.get("answer", "")

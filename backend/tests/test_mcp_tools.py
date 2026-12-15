@@ -181,9 +181,12 @@ class TestToolHappyPaths:
         captured = {}
 
         async def fake_run_agentic_query(
-            question, db, thread_id=None, access_scope=None
+            question, db, thread_id=None, access_scope=None, top_k=5
         ):
-            captured.update(question=question, thread_id=thread_id, access_scope=access_scope)
+            captured.update(
+                question=question, thread_id=thread_id,
+                access_scope=access_scope, top_k=top_k,
+            )
             return {
                 "answer": "营收同比增长 12%。[1]",
                 "citations": [
@@ -198,7 +201,7 @@ class TestToolHappyPaths:
         _patch_session(monkeypatch)
 
         result = await mcp.call_tool(
-            "agentic_search", {"question": "营收如何", "thread_id": "t-123"}
+            "agentic_search", {"question": "营收如何", "thread_id": "t-123", "top_k": 3}
         )
 
         assert result.is_error is False
@@ -211,10 +214,12 @@ class TestToolHappyPaths:
         assert captured["question"] == "营收如何"
         assert captured["thread_id"] == "t-123"
         assert captured["access_scope"] is not None, "access_scope 必须在调用 graph 前解析出来"
+        # F12：top_k 必须透传到 graph
+        assert captured["top_k"] == 3
 
     async def test_agentic_search_without_citations_omits_citation_block(self, monkeypatch):
         async def fake_run_agentic_query(
-            question, db, thread_id=None, access_scope=None
+            question, db, thread_id=None, access_scope=None, top_k=5
         ):
             return {"answer": "抱歉，知识库中没有相关信息。", "citations": [],
                     "trace": {}, "confidence_score": 0.0}
@@ -354,7 +359,8 @@ class TestContextParameterNotExposed:
         tool = next(t for t in tools if t.name == "agentic_search")
         props = set(tool.input_schema.get("properties", {}))
         assert "ctx" not in props, f"ctx 泄漏进参数表：{sorted(props)}"
-        assert props == {"question", "thread_id"}
+        # F12：top_k 是新增的可选参数，ctx 仍绝不能出现在 schema 里
+        assert props == {"question", "thread_id", "top_k"}
 
     async def test_other_tools_have_no_ctx_leak(self):
         tools = await mcp.list_tools()
@@ -534,7 +540,7 @@ class TestThreadIdPassthrough:
         seen: list[dict] = []
 
         async def fake_run_agentic_query(
-            question, db, thread_id=None, access_scope=None
+            question, db, thread_id=None, access_scope=None, top_k=5
         ):
             seen.append({
                 "thread_id": thread_id,
@@ -580,7 +586,7 @@ class TestThreadIdPassthrough:
         captured = {}
 
         async def fake_run_agentic_query(
-            question, db, thread_id=None, access_scope=None
+            question, db, thread_id=None, access_scope=None, top_k=5
         ):
             captured["thread_id"] = thread_id
             captured["scope"] = access_scope
@@ -607,7 +613,7 @@ class TestThreadIdPassthrough:
         captured = {}
 
         async def fake_run_agentic_query(
-            question, db, thread_id=None, access_scope=None
+            question, db, thread_id=None, access_scope=None, top_k=5
         ):
             captured["thread_id"] = thread_id
             return {"answer": "ok", "citations": [], "trace": {}, "confidence_score": 1.0}

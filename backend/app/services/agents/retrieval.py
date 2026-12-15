@@ -13,6 +13,23 @@ from app.access import AccessScope
 
 logger = logging.getLogger(__name__)
 
+# F12：每个子查询的检索条数。编排边界（graph._normalize_top_k）已经归一化过一次，
+# 这里再钳制一次作为最后一道防线（直接构造 state 调用 retrieve 的内部路径也受约束）。
+DEFAULT_TOP_K = 5
+MIN_TOP_K = 1
+MAX_TOP_K = 20
+
+
+def _resolve_top_k(value) -> int:
+    """state["top_k"] → [1, 20] 内的整数；缺省/非法值回落到 5。"""
+    if value is None:
+        return DEFAULT_TOP_K
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return DEFAULT_TOP_K
+    return max(MIN_TOP_K, min(number, MAX_TOP_K))
+
 
 class RetrievalAgent:
     """
@@ -72,6 +89,9 @@ class RetrievalAgent:
         )
 
         # 2. 混合检索
+        # F12：条数来自 state["top_k"]（graph 已归一化；这里再钳制一次）。
+        # 缺省仍是 5，与 REST/MCP 的默认值一致。
+        top_k = _resolve_top_k(state.get("top_k"))
         results: list[RetrievalResult] = []
         if self.retriever:
             access_scope = AccessScope.from_dict(raw_scope)
@@ -79,7 +99,7 @@ class RetrievalAgent:
                 query=sub_query.query,
                 query_embedding=query_embedding,
                 db=db,
-                top_k=5,
+                top_k=top_k,
                 access_scope=access_scope,
             )
 
@@ -137,7 +157,9 @@ class RetrievalAgent:
            从高分到低分累加，加入下一条会超预算就停；**至少保留已选中的第一条**
            （单条就超预算时也不能让 retrieved_chunks 变空）。
 
-        注意：这里不改检索本身的 ``top_k=5``（那是 F12 的范围）。
+        注意：这里的预算约束与 ``top_k`` **叠加**生效——单次 ``top_k`` 可以到 20，
+        但多个子查询合并后仍要过这里的条数（20）与字符（12000）预算，
+        所以调大 top_k 不会让 prompt 无界膨胀。
         """
         max_chunks = int(settings.agentic_max_chunks)
         max_chars = int(settings.agentic_max_context_chars)

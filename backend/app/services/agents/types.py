@@ -44,6 +44,10 @@ class GraphState(TypedDict):
     # === 输入 ===
     question: str                          # 用户原始问题
     history: Optional[list[dict]]          # 多轮对话历史 [{"role", "content"}]，用于指代消解
+    # F12：每个**子查询**的检索条数（1-20，缺省 5）。由编排边界（graph）统一归一化，
+    # RetrievalAgent 只读取并按 [1, 20] 再钳制一次；多子查询合并后的总量仍受
+    # agentic_max_chunks / agentic_max_context_chars 预算约束。
+    top_k: int
 
     # === Planner 输出 ===
     plan: list[SubQuery]                  # 子查询列表

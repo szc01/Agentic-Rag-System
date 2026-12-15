@@ -21,6 +21,28 @@ logger = logging.getLogger(__name__)
 # 最大自循环次数（Critic 每轮 +1，达到上限强制去 Synthesizer）
 MAX_ITERATIONS = 3
 
+# F12：每个子查询的检索条数（与 REST Query(ge=1, le=20) / MCP 钳制口径一致）
+DEFAULT_TOP_K = 5
+MIN_TOP_K = 1
+MAX_TOP_K = 20
+
+
+def _normalize_top_k(value) -> int:
+    """把任意来源的 top_k 归一化成 [1, 20] 内的整数。
+
+    REST（pydantic 已约束）/ SSE / MCP / 直接调用 graph 的内部脚本都会经过这里：
+      - ``None``、缺字段、非数值（如 "abc"）→ 默认 5；
+      - 能转成 int 的按 [1, 20] 钳制（0 → 1，999 → 20）。
+    同步与流式入口共用这一个函数，避免两条路径的默认值/边界漂移。
+    """
+    if value is None:
+        return DEFAULT_TOP_K
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return DEFAULT_TOP_K
+    return max(MIN_TOP_K, min(number, MAX_TOP_K))
+
 
 # ── Node 函数（每个 Agent 对应一个 Node）──────────
 
@@ -315,6 +337,7 @@ async def _invoke_graph(
     history: list[dict] | None = None,
     thread_id: str | None = None,
     access_scope: dict | None = None,
+    top_k: int = DEFAULT_TOP_K,
 ) -> tuple[dict, int]:
     """执行编排图，返回 (final_state, latency_ms)。
 
@@ -325,6 +348,9 @@ async def _invoke_graph(
     **会话归属**：真正写进 checkpointer 的 key 不是客户端给的原始 thread_id，而是
     `scoped_thread_id(...)` 拼出的「租户 + 用户 + 原始 id」。这样 REST 与 MCP 用同一套
     命名空间，且任意主体复用别人的 thread_id 也无法寻址到对方历史。
+
+    F12：``top_k`` 在这里归一化后写进初始 state，之后每一轮 retrieval_node 都从
+    state 读取，RetrievalAgent 不再硬编码 5。
     """
     import time
     start_time = time.time()
@@ -354,6 +380,7 @@ async def _invoke_graph(
             "report_mode": report_mode,
             "max_iterations": max_iterations,
             "access_scope": access_scope,
+            "top_k": _normalize_top_k(top_k),
         },
         config=config,
     )
@@ -401,6 +428,7 @@ async def run_agentic_query(
     history: list[dict] | None = None,
     thread_id: str | None = None,
     access_scope=None,
+    top_k: int = DEFAULT_TOP_K,
 ) -> dict:
     """
     一站式执行 Agentic RAG 查询。
@@ -410,6 +438,7 @@ async def run_agentic_query(
         db: 数据库会话
         history: 多轮对话历史 [{"role", "content"}]
         thread_id: 会话 ID（非空时启用 checkpointer 跨请求恢复历史）
+        top_k: 每个子查询的检索条数（1-20，缺省 5；越界/非法值在这里钳制）
 
     Returns:
         包含 answer / citations / confidence_score / trace 的字典
@@ -420,6 +449,7 @@ async def run_agentic_query(
         history=history,
         thread_id=thread_id,
         access_scope=access_scope.to_dict() if access_scope else None,
+        top_k=top_k,
     )
     result = _state_to_result(final_state, latency_ms)
 
@@ -477,6 +507,7 @@ async def run_agentic_query_stream(
     history: list[dict] | None = None,
     thread_id: str | None = None,
     access_scope=None,
+    top_k: int = DEFAULT_TOP_K,
 ):
     """
     Agentic 查询的流式变体：编排逻辑与 build_graph() 完全一致，
@@ -485,6 +516,9 @@ async def run_agentic_query_stream(
     复用同一套 agent 单例（planner/retrieval/critic/synthesizer），
     不依赖 LangGraph 的 astream_events（1.x 已弃用，行为跨版本不稳）。
 
+    F12：``top_k`` 与 ``_invoke_graph`` 用同一个 ``_normalize_top_k`` 归一化，
+    并写入**每一轮** retrieval state 与最终 final_state，保证流式路径同样生效。
+
     Yields:
         {"type": "status", "stage": ..., ...}   —— 编排进度（planning/retrieval/critic/synthesizing）
         {"type": "token", "content": str}       —— Synthesizer 逐 token 文本
@@ -492,6 +526,8 @@ async def run_agentic_query_stream(
     """
     import time
     start_time = time.time()
+
+    effective_top_k = _normalize_top_k(top_k)
 
     # 与 _invoke_graph 共用同一套会话命名空间（租户 + 用户 + 原始 id）。
     # None = 无状态单轮；空串/非法值仍然要走校验并抛错（不能退化成无状态）。
@@ -538,6 +574,7 @@ async def run_agentic_query_stream(
                 "critic_verdict": critic_verdict,
                 "iterations": iterations,
                 "max_iterations": max_iterations,
+                "top_k": effective_top_k,
                 "access_scope": (
                     access_scope.to_dict() if access_scope else None
                 ),
@@ -561,6 +598,7 @@ async def run_agentic_query_stream(
             "critic_verdict": critic_verdict,
             "iterations": iterations,
             "max_iterations": max_iterations,
+            "top_k": effective_top_k,
             "access_scope": access_scope.to_dict() if access_scope else None,
         }
         critic_result = await critic_agent.critique(state)
@@ -600,6 +638,7 @@ async def run_agentic_query_stream(
         "critic_verdict": critic_verdict,
         "iterations": iterations,
         "max_iterations": max_iterations,
+        "top_k": effective_top_k,
         "access_scope": access_scope.to_dict() if access_scope else None,
     }
     synth_result = None
