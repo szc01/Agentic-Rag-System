@@ -230,6 +230,14 @@ LLM 上下文成本同步上升。当前保留 500 字符作为精度、上下�
 - `POST /api/documents/{id}/replace` 递增版本并替换分片，解析/向量化成功后才删除旧版本；
 - BM25 支持增量增删和 PG JSONB 快照；管理员可通过 `/api/admin/bm25_rebuild` 全量重建。
 
+#### BM25 快照：合并写入与 revision CAS（F16）
+
+- **一次写库**：替换文档分片时走 `retriever.update_chunks(remove_ids, add_chunks, db)`——同一次索引锁内完成删旧 + 加新，只序列化并写入一次 JSONB 快照。此前 `remove_chunks` + `add_chunks` 各自落盘，同一份文档变更会产生两次 O(索引规模) 写放大。`add_chunks` / `remove_chunks` 的独立行为保持不变（空分片路径、删除文档路径仍各触发一次）。
+- **revision CAS**：快照 JSON 带自增 `revision`（从 1 起），内存侧记 `_snapshot_revision`。写入前对快照行加 `FOR UPDATE` 行锁再比较 revision，不一致即判冲突：记 warning、`rollback()` 结束只读事务、返回 `False`，**不覆盖**；「基线 > 0 但快照行已消失」同样按冲突处理。
+- **force**：`rebuild_from_db` 与启动期 fallback 重建调用 `save_snapshot(..., force=True)`，以数据库当前 revision 为基准 +1 覆盖（数据库是真相）；增量写入使用默认 `force=False`。
+- 冲突或落盘失败都不抛异常、不阻断入库业务，只记日志，由管理员重建兜底。
+- **边界**：CAS 只防「静默覆盖快照」；各进程的内存索引仍是各自独立的一份，水平扩展需要外部检索引擎，或 leader/重建机制。
+
 ---
 
 ## 评测结果

@@ -115,6 +115,8 @@ class HybridRetriever:
         self._idf: dict[str, float] = {}
         self._idf_dirty: bool = False
         self._index_built = False
+        # F16：已落盘快照的 revision 基线（CAS 比较用；0 表示"我还没写过/没读过快照"）
+        self._snapshot_revision: int = 0
         # 索引写锁：ensure_index 的「读快照/重建 + 落盘」和增量增删必须互斥。
         # 只在「写」路径持有；检索读路径不抢锁，靠 build 时的整体换引用保证一致。
         self._index_lock = asyncio.Lock()
@@ -199,7 +201,9 @@ class HybridRetriever:
             # 1. Fallback：全量从 PG 重建 → 立刻落盘，下次启动走快照路径
             chunks = await self._load_chunks_from_db(db)
             self.build_bm25_index(chunks)
-            await save_snapshot(self, db)
+            # 数据库是真相：这里有可能是「快照坏了/脱钩了」才走到重建，
+            # 内存基线不可信，必须 force 覆盖（否则会被自己的旧基线判冲突卡死）。
+            await save_snapshot(self, db, force=True)
 
     async def rebuild_from_db(self, db) -> tuple[int, int, bool]:
         """全量重建：持索引锁完成「读库 → 重建 → 落盘」。
@@ -215,7 +219,8 @@ class HybridRetriever:
         async with self._index_lock:
             chunks = await self._load_chunks_from_db(db)
             self.build_bm25_index(chunks)
-            ok = await save_snapshot(self, db)
+            # 重建是「以 DB 为准」，绕过 CAS：内存里的基线可能正是要丢弃的那份快照
+            ok = await save_snapshot(self, db, force=True)
             return len(chunks), len(self._postings), ok
 
     async def add_chunks(self, chunks: list[dict], db) -> None:
@@ -252,6 +257,44 @@ class HybridRetriever:
                 self._idf_dirty = True
                 # Day 9 Task 4：增量删除后落盘快照
                 from app.services.bm25_persistence import save_snapshot
+                await save_snapshot(self, db)
+
+    async def update_chunks(
+        self,
+        remove_ids: list[int],
+        add_chunks: list[dict],
+        db,
+    ) -> None:
+        """一次锁内完成「删旧分片 + 加新分片」，并且**只落一次快照**（F16）。
+
+        为什么需要它：入库替换旧版本时先 ``remove_chunks`` 再 ``add_chunks``，
+        两个方法各自会序列化整份 JSONB 并写库，同一份文档变更因此产生两次
+        O(索引规模) 的写放大。合并后一次写库。
+
+        语义：锁外先 ``ensure_index``（首次 cold start 若在锁内调用会自锁），
+        锁内做删 + 加、标记 ``_idf_dirty``；**只有内存索引真的变了才保存**，
+        没有变化（旧 id 不存在、新 chunk 已索引）不会产生多余写。
+
+        ``add_chunks`` / ``remove_chunks`` 的默认行为保持不变：它们仍各自触发
+        一次保存，既有调用方（空分片路径、删除文档路径）语义不受影响。
+        """
+        await self.ensure_index(db)
+        async with self._index_lock:
+            changed = False
+            for cid in remove_ids:
+                changed |= self._remove_chunk(cid)
+            for ch in add_chunks:
+                changed |= self._add_chunk(
+                    ch["chunk_id"],
+                    self._tokenize(ch["content"]),
+                    tenant_id=ch.get("tenant_id", "default"),
+                    owner_id=ch.get("owner_id"),
+                )
+            self._index_built = True
+            if changed:
+                self._idf_dirty = True
+                from app.services.bm25_persistence import save_snapshot
+                # 增量写入走默认 force=False：CAS 冲突时放弃覆盖，由重建兜底
                 await save_snapshot(self, db)
 
     def _reset_index(self) -> None:

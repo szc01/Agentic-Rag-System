@@ -110,8 +110,10 @@ class IngestionService:
             await db.commit()
 
             # 5. 增量更新 BM25 索引（首次会先全量加载现有 chunks）
-            await retriever.remove_chunks(existing_chunk_ids, db)
-            await retriever.add_chunks(
+            # F16：删旧 + 加新合并到一次索引锁、一次快照写入，避免同一文档变更
+            # 触发两次 O(索引规模) 的 JSONB 序列化与写库。
+            await retriever.update_chunks(
+                existing_chunk_ids,
                 [
                     {
                         "chunk_id": c.id,
