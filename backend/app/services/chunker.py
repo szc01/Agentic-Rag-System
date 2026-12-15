@@ -135,10 +135,14 @@ class DocumentChunker:
         """表格按行拆分，续块重复表头。
 
         规则：
-          - 首行视为表头；数据行按原顺序装入，每块 ≤ 上限；
+          - 首行视为表头；数据行按原顺序装入，每块 ≤ chunk_size；
           - 超限时开新块并重复表头；
           - 单行本身超限 → 该行按长度硬切（内容不丢，不重复数据行）；
-          - 首行本身超限 → 整段退化为长度硬切（无法再重复表头）。
+          - 首行本身超限 → 整段退化为长度硬切（无法再重复表头）；
+          - 表头 + 单行本身就放不下 → 退化为「表头单独成块、数据行不带表头」，
+            绝不拼出超过 chunk_size 的块（否则会突破 MAX_CHUNK_CHARS，
+            重新触发 embedding 侧静默截断）；
+          - 只有表头、没有数据行 → 返回表头，内容不丢。
         """
         lines = content.splitlines()
         if not lines:
@@ -146,32 +150,33 @@ class DocumentChunker:
         if len(lines) == 1:
             return self._hard_split(lines[0])
 
-        header, body = lines[0], lines[1:]
+        header = lines[0]
+        body = [line for line in lines[1:] if line.strip()]
         if len(header) > self.chunk_size:
             return self._hard_split(content)
+        if not body:
+            # 仅表头 / 表头后全是空行：保留表头，不能返回空列表
+            return [header] if header.strip() else []
 
         pieces: list[str] = []
         buffer = header
         started = False
 
         for line in body:
-            if not line.strip():
-                continue
-
             if len(line) > self.chunk_size:
                 # 单行超限：先输出已有块，再对该行做长度硬切
-                if started:
+                if started and buffer:
                     pieces.append(buffer)
                 segments = self._hard_split(line)
-                first = segments[0]
-                merged = f"{header}\n{first}" if header else first
-                if len(merged) <= self.chunk_size:
-                    pieces.append(merged)
-                else:
-                    if header:
-                        pieces.append(header)
-                    pieces.append(first)
-                pieces.extend(segments[1:])
+                if segments:
+                    merged = f"{header}\n{segments[0]}" if header else segments[0]
+                    if len(merged) <= self.chunk_size:
+                        pieces.append(merged)
+                    else:
+                        if header:
+                            pieces.append(header)
+                        pieces.append(segments[0])
+                    pieces.extend(segments[1:])
                 buffer = header
                 started = False
                 continue
@@ -180,13 +185,27 @@ class DocumentChunker:
             if len(candidate) <= self.chunk_size:
                 buffer = candidate
                 started = True
-            else:
-                if started:
-                    pieces.append(buffer)
-                buffer = f"{header}\n{line}" if header else line
-                started = True
+                continue
 
-        if started:
+            # 当前块已满：先输出（只有装入过数据行才输出，避免孤零零重复表头）
+            if started and buffer:
+                pieces.append(buffer)
+
+            merged = f"{header}\n{line}" if header else line
+            if len(merged) <= self.chunk_size:
+                buffer = merged
+                started = True
+                continue
+
+            # 表头 + 这一行本身就超限：表头单独成块，数据行不带表头。
+            # 清空 header，避免后续每一行都跟着重复一个放不下的表头。
+            if header:
+                pieces.append(header)
+                header = ""
+            buffer = line
+            started = True
+
+        if started and buffer:
             pieces.append(buffer)
         return pieces
 

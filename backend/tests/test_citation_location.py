@@ -177,6 +177,14 @@ class TestBackwardCompatibility:
         assert item.model_dump()["document_id"] == 42
         assert item.model_dump()["chunk_content"] == "原文"
 
+    def test_as_optional_int_handles_infinity(self):
+        """R7 顺手加固：float('inf') 转 int 抛 OverflowError，按非法值返回 None。"""
+        from app.utils.citation import as_optional_int
+
+        assert as_optional_int(float("inf")) is None
+        assert as_optional_int(float("-inf")) is None
+        assert as_optional_int(float("nan")) is None
+
 
 # ── 3. Synthesizer 三个出口 ────────────────────────────────
 

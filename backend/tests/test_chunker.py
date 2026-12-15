@@ -119,6 +119,91 @@ class TestTableSplit:
         assert "头" * 600 in joined
 
 
+class TestTableHeaderRowCombination:
+    """R7-1：表头与单行各自不超限、但拼起来超限时，也不得产出超限块。
+
+    旧实现 `buffer = header + "\\n" + line` 没有二次长度检查：当表头 300、
+    数据行 300、chunk_size=500 时会直接产出 601 字符的块；chunk_size=1024
+    时 700+800 甚至能产出 1501 字符块，超过 MAX_CHUNK_CHARS，重新触发
+    embedding 侧静默截断。
+    """
+
+    @staticmethod
+    def _chunks(content: str, chunk_size: int):
+        chunker = DocumentChunker(chunk_size=chunk_size, overlap=50)
+        return chunker.chunk_blocks(
+            [{"content": content, "metadata": {"is_table": True, "page_num": 5}}]
+        )
+
+    def test_header_300_and_single_row_300_under_500(self):
+        header, row = "H" * 300, "A" * 300
+        chunks = self._chunks(f"{header}\n{row}", 500)
+
+        assert chunks
+        assert all(len(c.content) <= 500 for c in chunks), [len(c.content) for c in chunks]
+        joined = "\n".join(c.content for c in chunks)
+        assert header in joined
+        assert joined.count(row) == 1
+        assert all(c.metadata["page_num"] == 5 for c in chunks)
+
+    def test_header_300_and_250_rows_continuation_under_500(self):
+        header = "H" * 300
+        rows = ["A" * 250, "B" * 250, "C" * 250]
+        chunks = self._chunks("\n".join([header] + rows), 500)
+
+        assert chunks
+        assert all(len(c.content) <= 500 for c in chunks), [len(c.content) for c in chunks]
+        joined = "\n".join(c.content for c in chunks)
+        for row in rows:
+            assert joined.count(row) == 1, f"{row[0]} 行必须且只能出现一次"
+        positions = [joined.index(row) for row in rows]
+        assert positions == sorted(positions), "数据行顺序不能乱"
+
+    def test_header_700_and_row_800_under_1024(self):
+        header, row = "H" * 700, "A" * 800
+        chunks = self._chunks(f"{header}\n{row}", 1024)
+
+        assert chunks
+        assert max(len(c.content) for c in chunks) <= 1024, [len(c.content) for c in chunks]
+        joined = "\n".join(c.content for c in chunks)
+        assert header in joined
+        assert joined.count(row) == 1
+
+    def test_header_300_first_row_100_then_250_rows(self):
+        header = "H" * 300
+        first, rest = "A" * 100, ["B" * 250, "C" * 250, "D" * 250]
+        chunks = self._chunks("\n".join([header, first] + rest), 500)
+
+        assert chunks
+        assert all(len(c.content) <= 500 for c in chunks), [len(c.content) for c in chunks]
+        joined = "\n".join(c.content for c in chunks)
+        for row in [first] + rest:
+            assert joined.count(row) == 1
+        positions = [joined.index(row) for row in [first] + rest]
+        assert positions == sorted(positions)
+
+    def test_header_only_table_keeps_header(self):
+        chunks = self._chunks("header\n\n\n", 500)
+        assert [c.content for c in chunks] == ["header"]
+
+    def test_sweep_never_exceeds_limit_and_keeps_every_row(self):
+        """组合扫描：不同表头/数据行长度下都 ≤ 上限，且数据行只出现一次。"""
+        for chunk_size in (200, 500, 1024):
+            for header_len in (5, chunk_size // 3, chunk_size - 10):
+                header = "H" * header_len
+                for row_len in (1, chunk_size // 2, chunk_size - 5):
+                    rows = ["A" * row_len, "B" * row_len]
+                    chunks = self._chunks("\n".join([header] + rows), chunk_size)
+                    assert chunks, (chunk_size, header_len, row_len)
+                    assert all(len(c.content) <= chunk_size for c in chunks), (
+                        "超限组合", chunk_size, header_len, row_len,
+                        [len(c.content) for c in chunks],
+                    )
+                    joined = "\n".join(c.content for c in chunks)
+                    for row in rows:
+                        assert joined.count(row) == 1
+
+
 # ── 3. 代码块 / 长章节 / 段落 ─────────────────────────────
 
 

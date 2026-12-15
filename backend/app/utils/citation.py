@@ -26,7 +26,8 @@ def as_optional_int(value) -> Optional[int]:
         return None
     try:
         return int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        # OverflowError：float('inf') / 超长 float 转 int 会抛，按「非法」处理
         return None
 
 

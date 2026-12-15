@@ -141,9 +141,19 @@ class DocumentParser:
 
         try:
             yield from parser_func(path)
-        except Exception as e:
-            logger.error(f"解析文件 {file_path} 失败: {e}")
+        except (DocumentParseError, UnsupportedFileFormat):
+            # 已归类的解析错误原样透传：EmptyDocumentError / DocumentLimitError
+            # 必须保留子类类型，job 层靠它区分「不可重试」。
             raise
+        except Exception as e:
+            # 第三方解析器（pdfplumber / python-docx / bs4…）抛出的确定性异常
+            # （损坏 PDF、合法 ZIP 但不是 DOCX、HTML 解析失败等）统一归入
+            # DocumentParseError：否则 job 会当成临时故障重试 3 次，且
+            # job.error 里只有底层英文异常，用户看不懂。
+            logger.error(f"解析文件 {file_path} 失败（{type(e).__name__}）: {e}")
+            raise DocumentParseError(
+                f"解析文件 {path.name} 失败（{type(e).__name__}）：{e}"
+            ) from e
 
     # ── 各格式解析实现 ──────────────────────────────
 

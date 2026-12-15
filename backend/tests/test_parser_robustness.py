@@ -9,8 +9,10 @@
   4. ingestion_jobs 对所有异常统一重试 3 次，确定性的解析失败也空转重试。
 
 本文件覆盖：GBK 解码、二进制乱码、空解析置 error、PDF 页数上限、
-DOCX 解压体积上限（在 python-docx 之前）、job 的可重试/不可重试分类。
-"""
+DOCX 解压体积上限（在 python-docx 之前）、job 的可重试/不可重试分类；
+R7-2 追加：第三方解析器异常（损坏 PDF、合法 ZIP 但不是 DOCX）统一归入
+DocumentParseError，且子类不被二次包装。"""
+import zipfile
 from types import SimpleNamespace
 
 import pytest
@@ -205,6 +207,61 @@ class TestParseLimits:
         assert "ZIP" in str(exc.value)
 
 
+# ── 3.5 第三方解析器异常归类（R7-2）──────────────────────
+
+
+class TestThirdPartyFailureIsWrapped:
+    """第三方解析器的确定性异常必须在 parse() 边界归入 DocumentParseError。
+
+    否则 job 会把「损坏 PDF」「合法 ZIP 但不是 DOCX」当成临时故障重试 3 次，
+    且 job.error 只有底层英文异常。
+    """
+
+    def test_valid_zip_without_docx_structure_is_parse_error(self, tmp_path):
+        # 合法 ZIP，但缺 [Content_Types].xml / word/document.xml：
+        # python-docx 抛 KeyError("There is no item named ...")
+        p = tmp_path / "not_a_docx.docx"
+        with zipfile.ZipFile(p, "w") as archive:
+            archive.writestr("hello.txt", "not a docx at all")
+
+        with pytest.raises(DocumentParseError) as exc:
+            list(DocumentParser().parse(str(p)))
+
+        assert type(exc.value) is DocumentParseError
+        assert "not_a_docx.docx" in str(exc.value)
+        assert exc.value.__cause__ is not None, "必须保留原始 cause 便于排查"
+
+    def test_broken_pdf_is_parse_error(self, tmp_path):
+        # 以 %PDF- 开头但结构损坏：pdfplumber/Pdfminer 抛 PdfminerException
+        p = tmp_path / "broken.pdf"
+        p.write_bytes(b"%PDF-1.4\n1 0 obj\nnot really a pdf\n%%EOF\n")
+
+        with pytest.raises(DocumentParseError) as exc:
+            list(DocumentParser().parse(str(p)))
+
+        assert type(exc.value) is DocumentParseError
+        assert "broken.pdf" in str(exc.value)
+
+    @pytest.mark.parametrize("error_type", [EmptyDocumentError, DocumentLimitError])
+    def test_known_subclasses_are_not_rewrapped(self, tmp_path, monkeypatch, error_type):
+        p = tmp_path / "doc.txt"
+        p.write_text("任意内容", encoding="utf-8")
+        parser = DocumentParser()
+
+        def boom(_path):
+            raise error_type("原始子类错误")
+            yield  # pragma: no cover
+
+        monkeypatch.setitem(parser._parsers, ".txt", boom)
+
+        with pytest.raises(DocumentParseError) as exc:
+            list(parser.parse(str(p)))
+
+        assert type(exc.value) is error_type, (
+            "EmptyDocumentError / DocumentLimitError 不能在边界被拍平成 DocumentParseError"
+        )
+
+
 # ── 4. job 重试分类 ────────────────────────────────────────
 
 
@@ -300,6 +357,44 @@ class TestJobRetryClassification:
 
         assert calls["n"] == 1
         assert job.status == "failed"
+
+    @pytest.mark.asyncio
+    async def test_real_corrupt_document_fails_on_first_attempt(self, monkeypatch, tmp_path):
+        """R7-2：损坏 docx 经真实 parser 抛 DocumentParseError，job 只尝试 1 次。"""
+        from app.services import ingestion_jobs as ij
+        from app.services.parser import DocumentParser
+
+        broken = tmp_path / "broken.docx"
+        broken.write_bytes(b"not a zip")
+
+        job = self._job()
+        doc = SimpleNamespace(id=1, status="queued")
+        session = _JobSession(job, doc)
+        calls = {"n": 0}
+        sleeps: list[float] = []
+
+        async def fake_ingest(_db, _doc_id):
+            calls["n"] += 1
+            # 走真实 parser：验证边界归类后的异常能被 job 识别为不可重试
+            list(DocumentParser().parse(str(broken)))
+
+        async def fake_sleep(seconds):
+            sleeps.append(seconds)
+
+        monkeypatch.setattr(ij, "AsyncSessionLocal", lambda: session)
+        monkeypatch.setattr(
+            ij, "ingestion_service", SimpleNamespace(ingest_document=fake_ingest)
+        )
+        monkeypatch.setattr(ij, "asyncio", SimpleNamespace(sleep=fake_sleep))
+
+        await ij.run_ingestion_job(1)
+
+        assert calls["n"] == 1
+        assert job.attempts == 1
+        assert job.status == "failed"
+        assert "DocumentParseError" in job.error
+        assert doc.status == "error"
+        assert sleeps == [], "确定性解析失败不能 sleep 重试"
 
     @pytest.mark.asyncio
     async def test_transient_error_still_retries(self, monkeypatch):
