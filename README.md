@@ -12,7 +12,7 @@
 | 端到端 QA | 66 条：正确率 **100%**、引用校验通过率 **100%**、P50 **5.35s**、平均成本 **¥0.0166/次**（本次关闭 Reranker） |
 | 性能治理 | Reranker 超时降级使 P99 从 3.13s → **1.63s**；BM25 快照冷启动提速 **~70×**（838ms→25ms） |
 | 安全隔离 | 租户/所有者过滤覆盖文档、BM25、向量检索、反馈、报告与看板；PII 脱敏与注入检测 |
-| 测试覆盖 | **751** 个 pytest 用例（含权限隔离、PII、注入、引用伪造、任务重试、MCP 端到端） |
+| 测试覆盖 | **843** 个 pytest 用例（含权限隔离、PII、注入、引用伪造、任务重试、元数据过滤、MCP 端到端） |
 | 评测体系 | **110** 条检索题 + **66** 条端到端 QA + 切分策略对比 + RAGAS + 性能基准 |
 
 ## 技术栈
@@ -31,7 +31,7 @@
 
 - **工具集成安全隔离**：MCP 端点加 ASGI 鉴权中间件（复用业务侧令牌校验），会话 ID 加调用方归属前缀实现物理隔离；核心能力以标准 MCP 工具暴露（Streamable HTTP + stdio 双通道），外部 Agent 可发现并调用。
 
-- **可量化评测体系**：自建 110 条检索题 + 66 条端到端 QA，执行四组消融、切分策略对比、RAGAS、答案正确率、引用准确率、延迟和成本评测；751 个 pytest 用例覆盖检索降级、流式事件、权限隔离、PII、注入与 MCP 工具。
+- **可量化评测体系**：自建 110 条检索题 + 66 条端到端 QA，执行四组消融、切分策略对比、RAGAS、答案正确率、引用准确率、延迟和成本评测；843 个 pytest 用例覆盖检索降级、流式事件、权限隔离、PII、注入与 MCP 工具。
 
 - **租户/所有者数据隔离**：`tenant_id + owner_id` 下推到文档 CRUD、BM25 候选、pgvector WHERE、引用回填、反馈、报告和看板；用户 B 无法搜索、删除或反馈用户 A 的文档。
 
@@ -186,7 +186,7 @@ pip install -r requirements.txt -r requirements-dev.txt   # ruff / mypy / pre-co
 ruff check backend/app backend/tests backend/scripts      # 当前 0 error
 python -m mypy                                            # 只检查 pyproject.toml 固定范围
 pre-commit install && pre-commit run --all-files
-cd backend && python -m pytest tests/ -q                  # 751 passed
+cd backend && python -m pytest tests/ -q                  # 843 passed
 ```
 
 - **Ruff**：`target-version = "py310"`（本地 3.10，Docker/CI 3.11），启用
@@ -334,6 +334,25 @@ created_at`，不含 tenant / owner / 答案内容。
 - **force**：`rebuild_from_db` 与启动期 fallback 重建调用 `save_snapshot(..., force=True)`，以数据库当前 revision 为基准 +1 覆盖（数据库是真相）；增量写入使用默认 `force=False`。
 - 冲突或落盘失败都不抛异常、不阻断入库业务，只记日志，由管理员重建兜底。
 - **边界**：CAS 只防「静默覆盖快照」；各进程的内存索引仍是各自独立的一份，水平扩展需要外部检索引擎，或 leader/重建机制。
+
+#### 检索元数据过滤：全链路收窄（F29）
+
+同一份 `filters` 对象从 REST / SSE / 报告 / MCP 一路透传到 BM25、pgvector 与 Agentic 每轮检索：
+
+```json
+{
+  "document_ids": [12, 34],
+  "file_types": ["pdf", "md"],
+  "metadata": {"is_table": true, "source_type": "pdf", "page_num": 3}
+}
+```
+
+- **字段**：`document_ids` 最多 50 个正整数；`file_types` 允许 `pdf/docx/md/markdown/txt/html/htm`（大小写、前导 `.` 自动规范化，`md↔markdown`、`html↔htm` 视为同族）；`metadata` 最多 5 个键，仅允许 `source_type/is_table/is_code/is_heading/page_num/section`，值类型分别为字符串/布尔/正整数/字符串。
+- **语义**：维度之间 AND、单维度内 OR；`None`、`[]`、`{}` 都表示不额外约束；非法字段/类型/长度直接 422（MCP 为可读的 `ToolError`），不会静默忽略。
+- **安全边界**：过滤条件始终与 `AccessScope`（tenant/owner）AND，不能放宽租户边界；传其他租户的 `document_id` 只会得到空结果。
+- **生效位置**：BM25 在打分与 `top_k` 截断前过滤；向量检索把文档、文件类型、JSONB 元数据条件下推到 SQL 的 `WHERE`（值全部走绑定参数），`ORDER BY ... LIMIT` 前完成；最终合并/精排/多样性选择不会二次放宽。索引或快照里缺属性的老 chunk 在带过滤条件时一律按「不匹配」处理（fail-closed），不带过滤时行为不变。
+- **接口**：`GET /api/search` 用 `filters` 查询参数传 URL 编码后的 JSON 字符串；`POST /api/search/chat`、`POST /api/search/chat/stream`、`POST /api/reports` 直接在 body 里传对象；MCP 的 `hybrid_search` / `agentic_search` / `generate_report` 增加同名可选对象参数。报告的 `stats.filters` 会记录规范化后的条件，便于复现检索范围。
+- **快照**：BM25 快照升到 schema v3，新增 `chunk_attributes`（`document_id/file_type/白名单 metadata`）；旧 v2 快照按既有版本校验 fallback 全量重建，CAS/revision 语义不变。
 
 #### 报告 PDF 导出：路径探测、headless 隔离与 HTML 净化（F17）
 
@@ -554,6 +573,7 @@ Critic 摘要展示条数同样来自配置 `CRITIC_MAX_CHUNKS`（默认 20）�
 ### MCP 工具集成
 
 - 暴露四个工具：`hybrid_search`、`agentic_search`、`generate_report`、`knowledge_base_stats`
+- 前三个检索/报告工具支持可选 `filters`（document_ids / file_types / metadata），与 REST 共用同一套校验，非法输入返回可读 `ToolError`
 - 传输：Streamable HTTP（`/mcp/`）+ stdio（`python -m app.mcp_server`）双通道
 - 外层 ASGI 中间件复用业务侧令牌校验（SDK 自带 DNS 重绑定防护只看 Host 头不够）
 - 会话 ID 加调用方归属前缀（`alice:会话1`），跨用户访问从"需要检查"变成"无法寻址"
@@ -563,7 +583,7 @@ Critic 摘要展示条数同样来自配置 `CRITIC_MAX_CHUNKS`（默认 20）�
 
 ```bash
 cd backend
-../.venv/Scripts/python.exe -m pytest tests/ -q                   # 751 passed
+../.venv/Scripts/python.exe -m pytest tests/ -q                   # 843 passed
 ../.venv/Scripts/python.exe -m pytest tests/ -q -m "not subprocess"  # 747 passed, 4 deselected
 ```
 
@@ -608,7 +628,7 @@ agentic-rag-system/
 │   ├── alembic/                 # 版本化迁移
 │   ├── scripts/                 # retrieval / ragas / end-to-end / chunking / benchmark
 │   ├── static/                  # 前端 SPA
-│   ├── tests/                   # 751 pytest 用例
+│   ├── tests/                   # 843 pytest 用例
 │   └── output/                  # 评测结果
 ├── backend/Dockerfile           # 应用镜像
 ├── monitoring/                  # Prometheus / Alertmanager

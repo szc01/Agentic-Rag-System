@@ -31,6 +31,7 @@ from app.config import settings
 from app.database import AsyncSessionLocal
 from app.security import user_from_token
 from app.access import AccessScope
+from app.retrieval_filters import RetrievalFilters, coerce_filters
 from app.thread_ids import MAX_THREAD_ID_CHARS, validate_thread_id
 from app.utils.citation import as_optional_int, citation_page_num
 
@@ -118,6 +119,18 @@ async def _caller_scope(ctx: "Context | None", db) -> AccessScope:
     )
 
 
+def _parse_tool_filters(filters: dict | None) -> RetrievalFilters | None:
+    """F29：MCP 工具 filters 入参走与 REST 同一套校验。
+
+    非法输入必须抛 ``ToolError``（SDK 只把 ToolError 的消息原样传给客户端；
+    ValueError 会被当成 crash，模型只看到 "Error executing tool ..."）。
+    """
+    try:
+        return coerce_filters(filters)
+    except ValueError as exc:
+        raise ToolError(f"filters 非法: {exc}") from exc
+
+
 # ── 工具 1：单轮混合检索 ──────────────────────────────────
 
 @mcp.tool(
@@ -131,15 +144,19 @@ async def _caller_scope(ctx: "Context | None", db) -> AccessScope:
 async def hybrid_search(
     query: str,
     top_k: int = 5,
+    filters: dict | None = None,
     ctx: Context | None = None,
 ) -> str:
-    """混合检索工具：query 为检索语句，top_k 为返回条数（1-20）。"""
+    """混合检索工具：query 为检索语句，top_k 为返回条数（1-20），
+    filters 为可选元数据过滤（document_ids / file_types / metadata）。
+    """
     from app.services.embedding import embedding_service
     from app.services.retriever import retriever
 
     if len(query) > _MAX_QUERY_CHARS:
         raise ToolError(f"query 过长（>{_MAX_QUERY_CHARS} 字符），请精简后重试")
     top_k = max(1, min(int(top_k), 20))
+    parsed_filters = _parse_tool_filters(filters)
 
     async with AsyncSessionLocal() as db:
         scope = await _caller_scope(ctx, db)
@@ -150,6 +167,7 @@ async def hybrid_search(
             db,
             top_k=top_k,
             access_scope=scope,
+            filters=parsed_filters,
         )
 
     if not results:
@@ -183,10 +201,12 @@ async def agentic_search(
     question: str,
     thread_id: str | None = None,
     top_k: int = 5,
+    filters: dict | None = None,
     ctx: Context | None = None,
 ) -> str:
     """Agentic 问答工具：question 为自然语言问题，thread_id 可选（传入可跨轮恢复会话），
-    top_k 为每个子查询的检索条数（1-20，缺省 5）。
+    top_k 为每个子查询的检索条数（1-20，缺省 5），
+    filters 为可选元数据过滤（document_ids / file_types / metadata）。
 
     thread_id 只做格式校验后**原样**传给 graph；「租户 + 用户」命名空间由
     app/thread_ids.py 在 checkpointer 写入处统一拼接（REST 走的是同一套规则）。
@@ -206,6 +226,7 @@ async def agentic_search(
             raise ToolError(str(exc)) from exc
     # F12：与 hybrid_search 同一套钳制口径（1-20）
     top_k = max(1, min(int(top_k), 20))
+    parsed_filters = _parse_tool_filters(filters)
 
     async with AsyncSessionLocal() as db:
         scope = await _caller_scope(ctx, db)
@@ -215,6 +236,7 @@ async def agentic_search(
             thread_id=thread_id,
             access_scope=scope,
             top_k=top_k,
+            filters=parsed_filters,
         )
 
     answer = result.get("answer", "")
@@ -252,18 +274,22 @@ async def agentic_search(
 async def generate_report(
     topic: str,
     depth: int = 3,
+    filters: dict | None = None,
     ctx: Context | None = None,
 ) -> str:
-    """调研报告工具：topic 为主题，depth 为检索深度（1-5）。"""
+    """调研报告工具：topic 为主题，depth 为检索深度（1-5），filters 为可选元数据过滤。"""
     from app.graph import run_agentic_report
 
     if len(topic) > _MAX_TOPIC_CHARS:
         raise ToolError(f"topic 过长（>{_MAX_TOPIC_CHARS} 字符），请精简后重试")
     depth = max(1, min(int(depth), 5))
+    parsed_filters = _parse_tool_filters(filters)
 
     async with AsyncSessionLocal() as db:
         scope = await _caller_scope(ctx, db)
-        result = await run_agentic_report(topic, depth, db, access_scope=scope)
+        result = await run_agentic_report(
+            topic, depth, db, access_scope=scope, filters=parsed_filters
+        )
     return result.get("answer", "")
 
 

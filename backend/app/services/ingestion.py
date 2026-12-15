@@ -118,6 +118,10 @@ class IngestionService:
                         "content": c.content,
                         "tenant_id": c.tenant_id,
                         "owner_id": c.owner_id,
+                        # F29：BM25 过滤属性（与向量侧 Document/metadata 条件同源）
+                        "document_id": doc.id,
+                        "file_type": getattr(doc, "file_type", "") or "",
+                        "metadata": getattr(c, "metadata_", None) or {},
                     }
                     for c in orm_chunks
                 ],

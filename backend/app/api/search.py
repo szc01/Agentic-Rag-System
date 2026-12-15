@@ -12,6 +12,7 @@ from sse_starlette.sse import EventSourceResponse
 from app.database import get_db
 from app.models.query_log import QueryLog
 from app.schemas.query import SearchRequest, SearchResponse, QueryFeedbackRequest
+from app.retrieval_filters import RetrievalFilters, parse_filters_param
 from app.graph import run_agentic_query, run_agentic_query_stream
 from app.access import AccessScope, coerce_scope, get_access_scope
 from app.services.retriever import retriever
@@ -36,6 +37,7 @@ async def _single_round_search(
     top_k: int,
     db: AsyncSession,
     access_scope: AccessScope | None = None,
+    filters: RetrievalFilters | None = None,
 ) -> dict:
     """单轮混合检索（不走 Agent 编排），结果转成与 agentic 一致的字典结构。"""
     query_embedding = await asyncio.to_thread(embedding_service.embed_query, q)
@@ -45,6 +47,7 @@ async def _single_round_search(
         db,
         top_k=top_k,
         access_scope=access_scope,
+        filters=filters,
     )
 
     # F21：同一套证据门限（rerank 优先、无 rerank 用 vector）。
@@ -109,6 +112,7 @@ async def _do_search(
     history: list[dict] | None = None,
     thread_id: str | None = None,
     access_scope: AccessScope | None = None,
+    filters: RetrievalFilters | None = None,
 ) -> dict:
     """执行检索（agentic 或单轮），返回统一结构字典。"""
     if use_agentic:
@@ -120,8 +124,11 @@ async def _do_search(
             thread_id=thread_id,
             access_scope=access_scope,
             top_k=top_k,
+            filters=filters,
         )
-    return await _single_round_search(q, top_k, db, access_scope=access_scope)
+    return await _single_round_search(
+        q, top_k, db, access_scope=access_scope, filters=filters
+    )
 
 
 async def _write_query_log(
@@ -194,6 +201,7 @@ async def _search_and_log(
     history: list[dict] | None = None,
     thread_id: str | None = None,
     access_scope: AccessScope | None = None,
+    filters: RetrievalFilters | None = None,
 ) -> dict:
     """执行检索 + 落库 QueryLog，返回统一结构字典（含 query_log_id）。
 
@@ -212,6 +220,7 @@ async def _search_and_log(
                 history=history,
                 thread_id=thread_id,
                 access_scope=access_scope,
+                filters=filters,
             )
         usage = usage_totals.to_dict()
     except Exception as e:
@@ -260,12 +269,29 @@ async def search(
     q: str = Query(..., min_length=1, max_length=2000, description="搜索关键词"),
     top_k: int = Query(default=5, ge=1, le=20),
     use_agentic: bool = Query(default=True),
+    filters: str | None = Query(
+        default=None,
+        description=(
+            "F29 检索过滤条件（JSON 字符串，需 URL 编码）。示例："
+            '{"document_ids":[1,2],"file_types":["pdf"],"metadata":{"is_table":true}}'
+        ),
+    ),
     db: AsyncSession = Depends(get_db),
     access_scope: AccessScope = Depends(get_access_scope),
 ):
     """同步搜索接口：默认走 Agentic 多步检索，use_agentic=False 走单轮混合检索"""
+    try:
+        parsed_filters = parse_filters_param(filters)
+    except ValueError as exc:
+        # 解析/校验失败必须是 422，不能让 JSON 错误冒成 500
+        raise HTTPException(status_code=422, detail=f"filters 非法: {exc}") from exc
     result = await _search_and_log(
-        q, top_k, use_agentic, db, access_scope=access_scope
+        q,
+        top_k,
+        use_agentic,
+        db,
+        access_scope=access_scope,
+        filters=parsed_filters,
     )
     return SearchResponse(
         answer=result["answer"],
@@ -294,6 +320,7 @@ async def chat(
         history=normalize_history(request.history),
         thread_id=request.thread_id,
         access_scope=access_scope,
+        filters=request.filters,
     )
     return SearchResponse(
         answer=result["answer"],
@@ -339,6 +366,7 @@ async def _stream_search(
     history: list[dict] | None = None,
     thread_id: str | None = None,
     access_scope: AccessScope | None = None,
+    filters: RetrievalFilters | None = None,
 ):
     """流式检索：yield (event, data_json) 元组，供 SSE 端点与测试复用。
 
@@ -364,6 +392,7 @@ async def _stream_search(
                     thread_id=thread_id,
                     access_scope=access_scope,
                     top_k=top_k,
+                    filters=filters,
                 ):
                     if evt["type"] == "status":
                         yield ("retrieval", json.dumps(evt, ensure_ascii=False))
@@ -377,7 +406,7 @@ async def _stream_search(
                     {"stage": "retrieval", "mode": "single_round"}, ensure_ascii=False
                 ))
                 result = await _single_round_search(
-                    question, top_k, db, access_scope=access_scope
+                    question, top_k, db, access_scope=access_scope, filters=filters
                 )
                 answer_parts.append(result["answer"])
                 yield ("token", json.dumps(result["answer"], ensure_ascii=False))
@@ -455,6 +484,7 @@ async def chat_stream(
             request.question, request.top_k, request.use_agentic, db,
             history=history, thread_id=request.thread_id,
             access_scope=access_scope,
+            filters=request.filters,
         ):
             yield {"event": event, "data": data}
 

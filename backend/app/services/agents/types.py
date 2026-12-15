@@ -79,3 +79,6 @@ class GraphState(TypedDict):
     max_iterations: int                   # 迭代上限（报告 depth 控制，问答默认 3）
     report_mode: bool                     # True 时 Synthesizer 走报告模式
     access_scope: Optional[dict]           # 本次请求的租户/所有者边界
+    # F29：规范化后的检索过滤条件（RetrievalFilters.to_state()）；None = 无额外约束。
+    # 每轮 retrieval（含 Critic 追加的子查询）都从 state 读取同一份条件。
+    filters: Optional[dict]

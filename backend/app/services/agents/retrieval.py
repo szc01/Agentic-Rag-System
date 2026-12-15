@@ -10,6 +10,7 @@ from app.services.embedding import embedding_service
 from app.services.retriever import HybridRetriever, RetrievalResult, retriever
 from app.services.agents.types import GraphState, SubQuery
 from app.access import AccessScope
+from app.retrieval_filters import coerce_filters
 
 logger = logging.getLogger(__name__)
 
@@ -83,6 +84,10 @@ class RetrievalAgent:
         sub_query = plan[idx]
         logger.info(f"Retrieval [{idx+1}/{len(plan)}]: {sub_query.query}")
 
+        # F29：过滤条件与 access_scope 一起从 state 读取；Critic 追加的子查询仍在
+        # 同一轮 state/plan 里执行，因此自动继承同一份条件，不需要单独传递。
+        filters = coerce_filters(state.get("filters"))
+
         # 1. 向量化查询（模型推理是 CPU 阻塞，丢线程池）
         query_embedding = await asyncio.to_thread(
             embedding_service.embed_query, sub_query.query
@@ -101,6 +106,7 @@ class RetrievalAgent:
                 db=db,
                 top_k=top_k,
                 access_scope=access_scope,
+                filters=filters,
             )
 
         # 3. 转为 dict 追加到 state

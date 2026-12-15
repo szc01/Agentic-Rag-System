@@ -32,6 +32,7 @@ async def _search_calls(monkeypatch, retriever):
         access_scope=None,
         rerank_override=None,
         apply_diversity=None,
+        filters=None,
     ):
         calls.append(
             {
@@ -238,7 +239,7 @@ class TestEnhanceDispatch:
 
         seen: list[list[float]] = []
 
-        async def fake_vector(embedding, top_k, db, access_scope=None):
+        async def fake_vector(embedding, top_k, db, access_scope=None, filters=None):
             seen.append(list(embedding))
             return []
 

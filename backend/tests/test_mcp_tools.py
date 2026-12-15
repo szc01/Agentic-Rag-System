@@ -112,7 +112,7 @@ class _FakeRetriever:
         self.calls = []
 
     async def hybrid_search(
-        self, query, query_embedding, db, top_k=5, access_scope=None
+        self, query, query_embedding, db, top_k=5, access_scope=None, filters=None
     ):
         self.calls.append({"query": query, "top_k": top_k, "embedding_len": len(query_embedding)})
         return self.results
@@ -181,7 +181,7 @@ class TestToolHappyPaths:
         captured = {}
 
         async def fake_run_agentic_query(
-            question, db, thread_id=None, access_scope=None, top_k=5
+            question, db, thread_id=None, access_scope=None, top_k=5, filters=None
         ):
             captured.update(
                 question=question, thread_id=thread_id,
@@ -219,7 +219,7 @@ class TestToolHappyPaths:
 
     async def test_agentic_search_without_citations_omits_citation_block(self, monkeypatch):
         async def fake_run_agentic_query(
-            question, db, thread_id=None, access_scope=None, top_k=5
+            question, db, thread_id=None, access_scope=None, top_k=5, filters=None
         ):
             return {"answer": "抱歉，知识库中没有相关信息。", "citations": [],
                     "trace": {}, "confidence_score": 0.0}
@@ -235,7 +235,7 @@ class TestToolHappyPaths:
     async def test_generate_report_returns_markdown_body(self, monkeypatch):
         captured = {}
 
-        async def fake_run_agentic_report(topic, depth, db, access_scope=None):
+        async def fake_run_agentic_report(topic, depth, db, access_scope=None, filters=None):
             captured.update(topic=topic, depth=depth)
             return {"answer": "# 调研报告\n\n## 摘要\n..."}
 
@@ -250,7 +250,7 @@ class TestToolHappyPaths:
     async def test_generate_report_clamps_depth(self, monkeypatch, requested, expected):
         captured = {}
 
-        async def fake_run_agentic_report(topic, depth, db, access_scope=None):
+        async def fake_run_agentic_report(topic, depth, db, access_scope=None, filters=None):
             captured["depth"] = depth
             return {"answer": "x"}
 
@@ -360,7 +360,8 @@ class TestContextParameterNotExposed:
         props = set(tool.input_schema.get("properties", {}))
         assert "ctx" not in props, f"ctx 泄漏进参数表：{sorted(props)}"
         # F12：top_k 是新增的可选参数，ctx 仍绝不能出现在 schema 里
-        assert props == {"question", "thread_id", "top_k"}
+        # F29：filters 是新增的可选元数据过滤参数
+        assert props == {"question", "thread_id", "top_k", "filters"}
 
     async def test_other_tools_have_no_ctx_leak(self):
         tools = await mcp.list_tools()
@@ -540,7 +541,7 @@ class TestThreadIdPassthrough:
         seen: list[dict] = []
 
         async def fake_run_agentic_query(
-            question, db, thread_id=None, access_scope=None, top_k=5
+            question, db, thread_id=None, access_scope=None, top_k=5, filters=None
         ):
             seen.append({
                 "thread_id": thread_id,
@@ -586,7 +587,7 @@ class TestThreadIdPassthrough:
         captured = {}
 
         async def fake_run_agentic_query(
-            question, db, thread_id=None, access_scope=None, top_k=5
+            question, db, thread_id=None, access_scope=None, top_k=5, filters=None
         ):
             captured["thread_id"] = thread_id
             captured["scope"] = access_scope
@@ -613,7 +614,7 @@ class TestThreadIdPassthrough:
         captured = {}
 
         async def fake_run_agentic_query(
-            question, db, thread_id=None, access_scope=None, top_k=5
+            question, db, thread_id=None, access_scope=None, top_k=5, filters=None
         ):
             captured["thread_id"] = thread_id
             return {"answer": "ok", "citations": [], "trace": {}, "confidence_score": 1.0}

@@ -148,7 +148,7 @@ class TestRetrieveIntegration:
         )
 
         class _FakeRetriever:
-            async def hybrid_search(self, query, query_embedding, db, top_k, access_scope):
+            async def hybrid_search(self, query, query_embedding, db, top_k, access_scope, filters=None):
                 return [
                     RetrievalResult(
                         chunk_id=7,

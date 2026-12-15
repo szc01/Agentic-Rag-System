@@ -34,6 +34,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.bm25_index_state import BM25IndexState
+from app.retrieval_filters import sanitize_metadata
 from app.utils.time import utc_now_naive
 
 if TYPE_CHECKING:
@@ -42,7 +43,9 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 # 快照 schema 版本号；不兼容时 fallback 到全量重建
-SCHEMA_VERSION = 2
+# v3（F29）：新增 chunk_attributes（document_id / file_type / 白名单 metadata），
+# 供 BM25 在 top-k 截断前做与向量侧一致的过滤。v2 快照自动 fallback 重建。
+SCHEMA_VERSION = 3
 
 
 @dataclass
@@ -55,6 +58,8 @@ class BM25Snapshot:
     chunk_ids: list[int]
     total_tokens: int
     chunk_scopes: dict[int, tuple[str, int | None]] = field(default_factory=dict)
+    # F29：过滤属性。旧构造方式不传时为空；带过滤条件时缺失属性按不匹配处理。
+    chunk_attributes: dict[int, dict] = field(default_factory=dict)
     # F16：快照版本号（从 1 起）。旧快照无该字段时按 0 加载，默认值保证既有构造方式不变。
     revision: int = 0
 
@@ -153,6 +158,21 @@ async def load_snapshot(db: AsyncSession) -> Optional[BM25Snapshot]:
             int(cid): (str(values[0]), int(values[1]) if values[1] is not None else None)
             for cid, values in state.get("chunk_scopes", {}).items()
         }
+        # F29：过滤属性；v3 之前没有该字段，但 v2 已在版本检查处 fallback，
+        # 这里用 get 兼容「手工构造的 v3 测试快照」。
+        chunk_attributes: dict[int, dict] = {}
+        for cid, attrs in (state.get("chunk_attributes") or {}).items():
+            if not isinstance(attrs, dict):
+                raise TypeError("chunk_attributes 的每一项必须是对象")
+            document_id = attrs.get("document_id")
+            metadata = attrs.get("metadata") or {}
+            if not isinstance(metadata, dict):
+                raise TypeError("chunk_attributes.metadata 必须是对象")
+            chunk_attributes[int(cid)] = {
+                "document_id": int(document_id) if document_id is not None else None,
+                "file_type": str(attrs.get("file_type") or "").strip().lower().lstrip("."),
+                "metadata": sanitize_metadata(metadata),
+            }
     except (KeyError, ValueError, TypeError, AttributeError) as e:
         logger.exception(f"BM25 快照反序列化字段缺失/类型错：{e!r}")
         return None
@@ -170,6 +190,7 @@ async def load_snapshot(db: AsyncSession) -> Optional[BM25Snapshot]:
         chunk_ids=chunk_ids,
         total_tokens=total_tokens,
         chunk_scopes=chunk_scopes,
+        chunk_attributes=chunk_attributes,
         revision=_read_revision(row),
     )
 
@@ -214,6 +235,7 @@ async def save_snapshot(
     chunk_ids = sorted(retriever._chunk_ids)
     total_tokens = retriever._total_tokens
     chunk_scopes = getattr(retriever, "_chunk_scopes", {})
+    chunk_attributes = getattr(retriever, "_chunk_attributes", {})
 
     # JSON 不允许 int keys，统一转 str
     snapshot_state = {
@@ -244,6 +266,15 @@ async def save_snapshot(
             str(cid): [tenant_id, owner_id]
             for cid in chunk_ids
             for tenant_id, owner_id in [chunk_scopes.get(cid, ("default", None))]
+        },
+        # F29：过滤属性（只存白名单 metadata，避免快照被任意元数据撑大）
+        "chunk_attributes": {
+            str(cid): {
+                "document_id": (chunk_attributes.get(cid) or {}).get("document_id"),
+                "file_type": (chunk_attributes.get(cid) or {}).get("file_type", ""),
+                "metadata": (chunk_attributes.get(cid) or {}).get("metadata", {}),
+            }
+            for cid in chunk_ids
         },
     }
 
@@ -321,6 +352,7 @@ def apply_snapshot(retriever: "HybridRetriever", snap: BM25Snapshot) -> None:
     retriever._chunk_ids = set(snap.chunk_ids)
     retriever._total_tokens = snap.total_tokens
     retriever._chunk_scopes = dict(snap.chunk_scopes)
+    retriever._chunk_attributes = dict(getattr(snap, "chunk_attributes", {}) or {})
     retriever._idf = {}
     retriever._idf_dirty = True
     retriever._index_built = True

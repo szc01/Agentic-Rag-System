@@ -24,7 +24,7 @@ class _SpyRetriever:
     def __init__(self):
         self.top_k_calls: list[int] = []
 
-    async def hybrid_search(self, query, query_embedding, db, top_k=5, access_scope=None):
+    async def hybrid_search(self, query, query_embedding, db, top_k=5, access_scope=None, filters=None):
         self.top_k_calls.append(top_k)
         return []
 
@@ -210,7 +210,7 @@ class TestRestAndSseEntrypoints:
         captured = {}
 
         async def fake_run_agentic_query(
-            q, db, history=None, thread_id=None, access_scope=None, top_k=5
+            q, db, history=None, thread_id=None, access_scope=None, top_k=5, filters=None
         ):
             captured["top_k"] = top_k
             return {"answer": "a", "citations": [], "confidence_score": 0.5, "trace": {}}
@@ -226,7 +226,7 @@ class TestRestAndSseEntrypoints:
 
         captured = {}
 
-        async def fake_single(q, top_k, db, access_scope=None):
+        async def fake_single(q, top_k, db, access_scope=None, filters=None):
             captured["top_k"] = top_k
             return {"answer": "a", "citations": [], "confidence_score": 0.5, "trace": {}}
 
@@ -246,7 +246,7 @@ class TestRestAndSseEntrypoints:
         captured = {}
 
         async def fake_run_agentic_query(
-            q, db, history=None, thread_id=None, access_scope=None, top_k=5
+            q, db, history=None, thread_id=None, access_scope=None, top_k=5, filters=None
         ):
             captured["top_k"] = top_k
             return {
@@ -287,7 +287,7 @@ class TestRestAndSseEntrypoints:
         captured = {}
 
         async def fake_stream(question, db, history=None, thread_id=None,
-                              access_scope=None, top_k=5):
+                              access_scope=None, top_k=5, filters=None):
             captured["top_k"] = top_k
             yield {
                 "type": "result",
@@ -326,7 +326,7 @@ class TestMcpAgenticTopK:
         import app.mcp_server as ms
 
         async def fake_run_agentic_query(
-            question, db, thread_id=None, access_scope=None, top_k=5
+            question, db, thread_id=None, access_scope=None, top_k=5, filters=None
         ):
             captured["top_k"] = top_k
             return {"answer": "ok", "citations": [], "trace": {}, "confidence_score": 1.0}

@@ -454,7 +454,7 @@ class TestMcpLocationText:
         import app.mcp_server as ms
         from app.mcp_server import mcp
 
-        async def fake_run_agentic_query(question, db, thread_id=None, access_scope=None, top_k=5):
+        async def fake_run_agentic_query(question, db, thread_id=None, access_scope=None, top_k=5, filters=None):
             return {
                 "answer": "营收增长[1]。",
                 "citations": [

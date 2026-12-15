@@ -155,10 +155,10 @@ class TestHybridSearchDiversity:
         async def ensure_index(_db):
             return None
 
-        def bm25(_query, _top_k, access_scope=None):
+        def bm25(_query, _top_k, access_scope=None, filters=None):
             return []
 
-        async def vector(_embedding, top_k, _db, access_scope=None):
+        async def vector(_embedding, top_k, _db, access_scope=None, filters=None):
             calls["vector_top_k"] = top_k
             return [(i + 1, 0.9 - i * 0.05) for i in range(count)]
 

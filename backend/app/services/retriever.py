@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 import jieba
 
 from app.config import settings
+from app.retrieval_filters import RetrievalFilters, coerce_filters, sanitize_metadata
 from app.services.diversity import select_diverse_results
 
 logger = logging.getLogger(__name__)
@@ -116,6 +117,9 @@ class HybridRetriever:
         self._doc_freq: dict[str, int] = {}                 # term -> 含该词的 chunk 数
         self._chunk_ids: set[int] = set()
         self._chunk_scopes: dict[int, tuple[str, int | None]] = {}
+        # F29：过滤所需属性（document_id / file_type / 白名单 metadata）。
+        # 旧调用方不传时保持空字典；带过滤条件时缺失属性按不匹配处理。
+        self._chunk_attributes: dict[int, dict] = {}
         self._total_tokens: int = 0
         self._idf: dict[str, float] = {}
         self._idf_dirty: bool = False
@@ -145,6 +149,7 @@ class HybridRetriever:
         staging._doc_freq = {}
         staging._chunk_ids = set()
         staging._chunk_scopes = {}
+        staging._chunk_attributes = {}
         staging._total_tokens = 0
         staging._idf = {}
         staging._idf_dirty = False
@@ -159,6 +164,7 @@ class HybridRetriever:
         self._doc_freq = staging._doc_freq
         self._chunk_ids = staging._chunk_ids
         self._chunk_scopes = staging._chunk_scopes
+        self._chunk_attributes = staging._chunk_attributes
         self._total_tokens = staging._total_tokens
         self._idf = staging._idf
         self._idf_dirty = True
@@ -177,6 +183,9 @@ class HybridRetriever:
                 self._tokenize(ch["content"]),
                 tenant_id=ch.get("tenant_id", "default"),
                 owner_id=ch.get("owner_id"),
+                document_id=ch.get("document_id"),
+                file_type=ch.get("file_type"),
+                metadata=ch.get("metadata"),
             )
         self._install_index(staging)
         logger.info(f"BM25 索引构建完成，共 {len(self._chunk_ids)} 个分片")
@@ -243,6 +252,9 @@ class HybridRetriever:
                     self._tokenize(ch["content"]),
                     tenant_id=ch.get("tenant_id", "default"),
                     owner_id=ch.get("owner_id"),
+                    document_id=ch.get("document_id"),
+                    file_type=ch.get("file_type"),
+                    metadata=ch.get("metadata"),
                 )
             self._index_built = True
             if changed:
@@ -294,6 +306,9 @@ class HybridRetriever:
                     self._tokenize(ch["content"]),
                     tenant_id=ch.get("tenant_id", "default"),
                     owner_id=ch.get("owner_id"),
+                    document_id=ch.get("document_id"),
+                    file_type=ch.get("file_type"),
+                    metadata=ch.get("metadata"),
                 )
             self._index_built = True
             if changed:
@@ -310,6 +325,7 @@ class HybridRetriever:
         self._doc_freq = {}
         self._chunk_ids = set()
         self._chunk_scopes = {}
+        self._chunk_attributes = {}
         self._total_tokens = 0
         self._idf = {}
         self._idf_dirty = True
@@ -322,8 +338,15 @@ class HybridRetriever:
         *,
         tenant_id: str = "default",
         owner_id: int | None = None,
+        document_id: int | None = None,
+        file_type: str | None = None,
+        metadata: dict | None = None,
     ) -> bool:
-        """往倒排索引插入一个 chunk；已存在则跳过（幂等），返回是否发生变化。"""
+        """往倒排索引插入一个 chunk；已存在则跳过（幂等），返回是否发生变化。
+
+        F29：额外记录过滤属性。缺省值保持兼容——老调用方不传时这些属性为空，
+        带过滤条件检索时按「不匹配」处理（fail-closed），不影响无过滤路径。
+        """
         if chunk_id in self._chunk_ids:
             return False
         freqs: dict[str, int] = {}
@@ -334,6 +357,11 @@ class HybridRetriever:
         self._total_tokens += len(tokens)
         self._chunk_ids.add(chunk_id)
         self._chunk_scopes[chunk_id] = (tenant_id or "default", owner_id)
+        self._chunk_attributes[chunk_id] = {
+            "document_id": document_id,
+            "file_type": (file_type or "").strip().lower().lstrip("."),
+            "metadata": sanitize_metadata(metadata),
+        }
         for t, tf in freqs.items():
             self._postings.setdefault(t, {})[chunk_id] = tf
             self._doc_freq[t] = self._doc_freq.get(t, 0) + 1
@@ -346,6 +374,7 @@ class HybridRetriever:
             return False
         self._chunk_ids.discard(chunk_id)
         self._chunk_scopes.pop(chunk_id, None)
+        self._chunk_attributes.pop(chunk_id, None)
         self._total_tokens -= self._doc_lengths.pop(chunk_id, 0)
         for t, tf in freqs.items():
             post = self._postings.get(t)
@@ -406,12 +435,21 @@ class HybridRetriever:
         return score
 
     async def _load_chunks_from_db(self, db) -> list[dict]:
-        """从数据库加载全部 chunk（id + content）用于构建 BM25。"""
+        """从数据库加载全部 chunk（含 F29 过滤属性）用于构建 BM25。"""
         from sqlalchemy import select
         from app.models.chunk import Chunk
+        from app.models.document import Document
 
         result = await db.execute(
-            select(Chunk.id, Chunk.content, Chunk.tenant_id, Chunk.owner_id)
+            select(
+                Chunk.id,
+                Chunk.content,
+                Chunk.tenant_id,
+                Chunk.owner_id,
+                Chunk.document_id,
+                Chunk.metadata_,
+                Document.file_type,
+            ).join(Document, Chunk.document_id == Document.id)
         )
         rows = result.all()
         return [
@@ -420,6 +458,9 @@ class HybridRetriever:
                 "content": r.content,
                 "tenant_id": r.tenant_id,
                 "owner_id": r.owner_id,
+                "document_id": r.document_id,
+                "file_type": r.file_type,
+                "metadata": r.metadata_ or {},
             }
             for r in rows
         ]
@@ -472,6 +513,7 @@ class HybridRetriever:
         access_scope=None,
         rerank_override: bool | None = None,
         apply_diversity: bool | None = None,
+        filters: RetrievalFilters | dict | None = None,
     ) -> list[RetrievalResult]:
         """
         执行检索，返回排序后的结果列表。
@@ -496,17 +538,22 @@ class HybridRetriever:
                   ``None``（默认）= 执行；``False`` = 跳过并保留当前排序。
                   查询改写的子查询必须传 ``False``：RRF 按子查询排名计分，子查询内部
                   先做 MMR 会污染排名；最终合并后由外层统一执行一次。
+            filters: F29 元数据过滤（``RetrievalFilters`` 或同构 dict）。
+                  ``None``/空条件 = 不额外约束；非法输入抛 ``ValueError``。
+                  过滤在两路召回与候选池截断**之前**生效，且始终与 ``access_scope``
+                  取 AND，不会放宽租户/所有者边界。
 
         Returns:
             排序后的 RetrievalResult 列表（已回填 content/document_title/metadata）
 
         Raises:
-            ValueError: 鉴权开启但没有显式传 access_scope。
+            ValueError: 鉴权开启但没有显式传 access_scope；或 filters 非法。
                 `AccessScope` 的默认值（tenant=default / is_admin=True）是为了本地
                 演示零配置，但在鉴权开启的部署里，漏传 scope 等于「静默返回全库」。
                 这里 fail-fast，杜绝这类隐性越权路径（调用方若确实想读全量，应显式
                 构造一个 demo scope，而不是省略参数）。
         """
+        filters = coerce_filters(filters)
         if access_scope is None and settings.auth_enabled:
             raise ValueError("鉴权开启时检索必须显式提供 access_scope")
 
@@ -529,6 +576,7 @@ class HybridRetriever:
                 access_scope=access_scope,
                 reranker_enabled=use_reranker,
                 use_hyde=use_hyde,
+                filters=filters,
             )
         if use_hyde:
             hypo_emb = await self._hyde_embedding(query)
@@ -551,14 +599,18 @@ class HybridRetriever:
 
         # 1. BM25 稀疏检索（mode="vector" 时跳过）
         bm25_results = (
-            self._bm25_search(query, candidate_k * 2, access_scope=access_scope)
+            self._bm25_search(query, candidate_k * 2, access_scope=access_scope, filters=filters)
             if self._index_built and mode != "vector" else []
         )
 
         # 2. 向量稠密检索（mode="bm25" 时跳过；pgvector 余弦距离，走 HNSW 索引）
         vector_results = (
             await self._vector_search(
-                query_embedding, candidate_k * 2, db, access_scope=access_scope
+                query_embedding,
+                candidate_k * 2,
+                db,
+                access_scope=access_scope,
+                filters=filters,
             )
             if mode != "bm25" else []
         )
@@ -642,6 +694,7 @@ class HybridRetriever:
         access_scope=None,
         reranker_enabled: bool | None = None,
         use_hyde: bool = False,
+        filters: RetrievalFilters | None = None,
     ) -> list[RetrievalResult]:
         """查询改写：原始 query + LLM 改写变体分别召回（无精排），RRF 合并候选后统一精排。
 
@@ -691,6 +744,7 @@ class HybridRetriever:
                 rerank_override=False,  # 子查询召回不做精排
                 # 子查询保留原始排名供 RRF 合并；多样性只在合并后做一次
                 apply_diversity=False,
+                filters=filters,
             )
         )
         for q in variants:
@@ -706,6 +760,7 @@ class HybridRetriever:
                     access_scope=access_scope,
                     rerank_override=False,  # 子查询召回不做精排
                     apply_diversity=False,
+                    filters=filters,
                 )
             )
 
@@ -769,10 +824,16 @@ class HybridRetriever:
         query: str,
         top_k: int,
         access_scope=None,
+        filters: RetrievalFilters | dict | None = None,
     ) -> list[tuple[int, float]]:
-        """BM25 检索：只对含查询词的候选 chunk 打分（倒排索引剪枝）。"""
+        """BM25 检索：只对含查询词的候选 chunk 打分（倒排索引剪枝）。
+
+        F29：``access_scope`` 与 ``filters`` 都在打分/``top_k`` 截断前生效。
+        索引里缺少过滤属性（老快照/老调用方）的 chunk 直接判为不匹配。
+        """
         if not self._index_built:
             return []
+        filters = coerce_filters(filters)
         self._ensure_idf()
         tokens = self._tokenize(query)
 
@@ -787,6 +848,17 @@ class HybridRetriever:
                 cid for cid in candidates
                 if access_scope.can_access(*self._chunk_scopes.get(cid, ("default", None)))
             }
+        if filters is not None:
+            matched: set[int] = set()
+            for cid in candidates:
+                attrs = self._chunk_attributes.get(cid) or {}
+                if filters.matches(
+                    document_id=attrs.get("document_id"),
+                    file_type=attrs.get("file_type"),
+                    metadata=attrs.get("metadata"),
+                ):
+                    matched.add(cid)
+            candidates = matched
         scored = [(cid, self._bm25_score(tokens, cid)) for cid in candidates]
         scored = [(cid, s) for cid, s in scored if s > 0]
         scored.sort(key=lambda x: (-x[1], x[0]))  # 分数降序，同分按 chunk_id 升序（与旧实现一致）
@@ -798,24 +870,40 @@ class HybridRetriever:
         top_k: int,
         db,
         access_scope=None,
+        filters: RetrievalFilters | dict | None = None,
     ) -> list[tuple[int, float]]:
-        """pgvector 余弦相似度检索（ORDER BY <=> 可命中 HNSW vector_cosine_ops）"""
-        from sqlalchemy import select
-        from app.models.chunk import Chunk
+        """pgvector 余弦相似度检索（ORDER BY <=> 可命中 HNSW vector_cosine_ops）。
 
+        F29：文档级/文件类型/分片元数据条件全部下推到 SQL，在 ``LIMIT top_k``
+        之前生效；``AccessScope`` 条件始终保留并与过滤条件 AND。
+        """
+        from sqlalchemy import func, select
+        from app.models.chunk import Chunk
+        from app.models.document import Document
+
+        filters = coerce_filters(filters)
         distance = Chunk.embedding.cosine_distance(query_embedding)
         conditions = [Chunk.embedding.isnot(None)]
         if access_scope is not None:
             conditions.extend(access_scope.conditions(Chunk))
-        stmt = (
-            select(
-                Chunk.id,
-                (1 - distance).label("similarity"),
-            )
-            .where(*conditions)
-            .order_by(distance)
-            .limit(top_k)
-        )
+        stmt = select(Chunk.id, (1 - distance).label("similarity"))
+        if filters is not None:
+            if filters.document_ids:
+                conditions.append(Chunk.document_id.in_(list(filters.document_ids)))
+            if filters.file_types:
+                stmt = stmt.join(Document, Chunk.document_id == Document.id)
+                conditions.append(
+                    func.lower(Document.file_type).in_(sorted(filters.file_type_set or ()))
+                )
+            if filters.metadata:
+                for key, value in filters.metadata.items():
+                    if isinstance(value, bool):
+                        rendered = "true" if value else "false"
+                    else:
+                        rendered = str(value)
+                    # JSON 路径与值都走绑定参数，不拼接任何不可信字符串
+                    conditions.append(Chunk.metadata_[key].as_string() == rendered)
+        stmt = stmt.where(*conditions).order_by(distance).limit(top_k)
         result = await db.execute(stmt)
         rows = result.all()
         return [(row[0], float(row[1])) for row in rows]

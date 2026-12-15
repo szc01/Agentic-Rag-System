@@ -13,6 +13,7 @@ from app.services.agents.planner import planner_agent
 from app.services.agents.retrieval import retrieval_agent
 from app.services.agents.critic import critic_agent
 from app.services.agents.synthesizer import synthesizer_agent, _normalize_confidence
+from app.retrieval_filters import coerce_filters
 from app.thread_ids import scoped_thread_id
 from app.utils.history import trim_history
 
@@ -338,6 +339,7 @@ async def _invoke_graph(
     thread_id: str | None = None,
     access_scope: dict | None = None,
     top_k: int = DEFAULT_TOP_K,
+    filters=None,
 ) -> tuple[dict, int]:
     """执行编排图，返回 (final_state, latency_ms)。
 
@@ -351,10 +353,14 @@ async def _invoke_graph(
 
     F12：``top_k`` 在这里归一化后写进初始 state，之后每一轮 retrieval_node 都从
     state 读取，RetrievalAgent 不再硬编码 5。
+
+    F29：``filters`` 同样在这里规范化后写进初始 state；所有 retrieval 轮次
+    （含 Critic 追加的子查询）复用同一份条件。
     """
     import time
     start_time = time.time()
 
+    normalized_filters = coerce_filters(filters)
     graph = get_compiled_graph()
 
     # 没传（None）才自动生成一次性会话 id；空串/非法值交给 scoped_thread_id 抛错。
@@ -381,6 +387,7 @@ async def _invoke_graph(
             "max_iterations": max_iterations,
             "access_scope": access_scope,
             "top_k": _normalize_top_k(top_k),
+            "filters": normalized_filters.to_state() if normalized_filters else None,
         },
         config=config,
     )
@@ -441,6 +448,7 @@ async def run_agentic_query(
     thread_id: str | None = None,
     access_scope=None,
     top_k: int = DEFAULT_TOP_K,
+    filters=None,
 ) -> dict:
     """
     一站式执行 Agentic RAG 查询。
@@ -451,6 +459,7 @@ async def run_agentic_query(
         history: 多轮对话历史 [{"role", "content"}]
         thread_id: 会话 ID（非空时启用 checkpointer 跨请求恢复历史）
         top_k: 每个子查询的检索条数（1-20，缺省 5；越界/非法值在这里钳制）
+        filters: F29 检索过滤条件（RetrievalFilters / dict / None），非法输入抛 ValueError
 
     Returns:
         包含 answer / citations / confidence_score / trace 的字典
@@ -462,6 +471,7 @@ async def run_agentic_query(
         thread_id=thread_id,
         access_scope=access_scope.to_dict() if access_scope else None,
         top_k=top_k,
+        filters=filters,
     )
     result = _state_to_result(final_state, latency_ms)
 
@@ -480,6 +490,7 @@ async def run_agentic_report(
     depth: int,
     db,  # AsyncSession
     access_scope=None,
+    filters=None,
 ) -> dict:
     """
     执行 Agentic 调研报告编排（Synthesizer 走报告模式）。
@@ -488,6 +499,8 @@ async def run_agentic_report(
         topic: 调研主题
         depth: 检索深度（迭代轮数，1-5）
         db: 数据库会话
+        access_scope: 本次请求的租户/所有者边界
+        filters: F29 检索过滤条件（RetrievalFilters / dict / None）
 
     Returns:
         与 run_agentic_query 同构的字典，answer 为完整 Markdown 报告全文
@@ -499,6 +512,7 @@ async def run_agentic_report(
         report_mode=True,
         max_iterations=max_iterations,
         access_scope=access_scope.to_dict() if access_scope else None,
+        filters=filters,
     )
     result = _state_to_result(final_state, latency_ms)
 
@@ -520,6 +534,7 @@ async def run_agentic_query_stream(
     thread_id: str | None = None,
     access_scope=None,
     top_k: int = DEFAULT_TOP_K,
+    filters=None,
 ):
     """
     Agentic 查询的流式变体：编排逻辑与 build_graph() 完全一致，
@@ -531,6 +546,9 @@ async def run_agentic_query_stream(
     F12：``top_k`` 与 ``_invoke_graph`` 用同一个 ``_normalize_top_k`` 归一化，
     并写入**每一轮** retrieval state 与最终 final_state，保证流式路径同样生效。
 
+    F29：``filters`` 同样写入每一轮 retrieval state 与 final_state；Critic 追加的
+    补充子查询在同一个 ``plan`` 循环里执行，自动继承同一份过滤条件。
+
     Yields:
         {"type": "status", "stage": ..., ...}   —— 编排进度（planning/retrieval/critic/synthesizing）
         {"type": "token", "content": str}       —— Synthesizer 逐 token 文本
@@ -540,6 +558,8 @@ async def run_agentic_query_stream(
     start_time = time.time()
 
     effective_top_k = _normalize_top_k(top_k)
+    normalized_filters = coerce_filters(filters)
+    filters_state = normalized_filters.to_state() if normalized_filters else None
 
     # 与 _invoke_graph 共用同一套会话命名空间（租户 + 用户 + 原始 id）。
     # None = 无状态单轮；空串/非法值仍然要走校验并抛错（不能退化成无状态）。
@@ -590,6 +610,7 @@ async def run_agentic_query_stream(
                 "access_scope": (
                     access_scope.to_dict() if access_scope else None
                 ),
+                "filters": filters_state,
             }
             update = await retrieval_agent.retrieve(state, db)
             retrieved_chunks = update.get("retrieved_chunks", retrieved_chunks)
@@ -612,6 +633,7 @@ async def run_agentic_query_stream(
             "max_iterations": max_iterations,
             "top_k": effective_top_k,
             "access_scope": access_scope.to_dict() if access_scope else None,
+            "filters": filters_state,
         }
         critic_result = await critic_agent.critique(state)
         critic_verdict = critic_result["critic_verdict"]
@@ -652,6 +674,7 @@ async def run_agentic_query_stream(
         "max_iterations": max_iterations,
         "top_k": effective_top_k,
         "access_scope": access_scope.to_dict() if access_scope else None,
+        "filters": filters_state,
     }
     synth_result = None
     async for kind, payload in synthesizer_agent.synthesize_stream(final_state):

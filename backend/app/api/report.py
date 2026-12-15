@@ -21,6 +21,7 @@ from app.config import settings
 from app.access import AccessScope, coerce_scope, get_access_scope
 from app.database import get_db, AsyncSessionLocal
 from app.models.report import Report
+from app.retrieval_filters import RetrievalFilters, coerce_filters
 from app.usage import track_usage
 from app.utils.time import utc_now_naive
 
@@ -368,9 +369,18 @@ class ReportGenerateRequest(BaseModel):
     topic: str = Field(..., min_length=1, max_length=500, description="调研主题")
     depth: int = Field(default=2, ge=1, le=5, description="检索深度（迭代轮数）")
     format: str = Field(default="markdown", pattern="^(markdown|pdf)$")
+    # F29：与搜索接口同一套过滤模型；后台任务显式携带，最终写入 report.stats
+    filters: RetrievalFilters | None = Field(
+        default=None,
+        description="文档/文件类型/分片元数据过滤条件（与租户边界 AND）",
+    )
 
 
-async def _generate_report_task(report_id: int, scope_data: dict | None = None) -> None:
+async def _generate_report_task(
+    report_id: int,
+    scope_data: dict | None = None,
+    filters_data: dict | None = None,
+) -> None:
     """后台任务：跑 Agentic 报告编排，回写 Report 记录。
 
     使用独立的数据库会话（请求会话在响应后已关闭），
@@ -384,13 +394,16 @@ async def _generate_report_task(report_id: int, scope_data: dict | None = None) 
             logger.warning(f"报告后台任务: report {report_id} 不存在")
             return
 
+        # F29：后台任务显式携带过滤条件（不依赖请求对象生命周期）
         try:
+            normalized_filters = coerce_filters(filters_data)
             with track_usage() as usage:
                 result = await run_agentic_report(
                     report.topic,
                     report.depth,
                     db,
                     access_scope=AccessScope.from_dict(scope_data),
+                    filters=normalized_filters,
                 )
             usage_data = usage.to_dict()
 
@@ -402,6 +415,10 @@ async def _generate_report_task(report_id: int, scope_data: dict | None = None) 
                 "iterations": result["trace"]["iterations"],
                 "confidence": result["confidence_score"],
                 "usage": usage_data,
+                # F29：记录规范化后的过滤条件，便于复现同一次报告检索范围
+                "filters": (
+                    normalized_filters.to_state() if normalized_filters else None
+                ),
             }
             report.status = "ready"
             report.completed_at = utc_now_naive()
@@ -453,12 +470,19 @@ async def generate_report(
         status="generating",
         tenant_id=scope.tenant_id,
         owner_id=scope.owner_id,
+        # 创建时就落过滤条件：即使后台生成失败，也能看出这次报告限定的检索范围
+        stats={"filters": request.filters.to_state() if request.filters else None},
     )
     db.add(report)
     await db.commit()
     await db.refresh(report)
 
-    background_tasks.add_task(_generate_report_task, report.id, scope.to_dict())
+    background_tasks.add_task(
+        _generate_report_task,
+        report.id,
+        scope.to_dict(),
+        request.filters.to_state() if request.filters else None,
+    )
 
     return {
         "report_id": report.id,

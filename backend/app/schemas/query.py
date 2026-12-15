@@ -3,6 +3,7 @@ from pydantic import BaseModel, Field
 from typing import Optional
 
 from app.thread_ids import THREAD_ID_PATTERN
+from app.retrieval_filters import RetrievalFilters
 
 
 class CitationItem(BaseModel):
@@ -50,6 +51,11 @@ class SearchRequest(BaseModel):
             "只允许字母、数字、点、下划线、连字符，长度 1-128；"
             "服务端会拼上租户+用户命名空间后再作为 checkpointer key。"
         ),
+    )
+    # F29：检索元数据过滤；None/空对象 = 不额外约束。非法输入由 Pydantic 返回 422。
+    filters: Optional[RetrievalFilters] = Field(
+        default=None,
+        description="文档/文件类型/分片元数据过滤条件（与租户边界 AND）",
     )
 
 
