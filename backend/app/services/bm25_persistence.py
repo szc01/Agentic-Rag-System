@@ -27,6 +27,8 @@
 from __future__ import annotations
 
 import logging
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Optional
 
@@ -46,6 +48,35 @@ logger = logging.getLogger(__name__)
 # v3（F29）：新增 chunk_attributes（document_id / file_type / 白名单 metadata），
 # 供 BM25 在 top-k 截断前做与向量侧一致的过滤。v2 快照自动 fallback 重建。
 SCHEMA_VERSION = 3
+
+# F31：只有 ensure_index 的「加载失败 → 全量重建」才应计入 fallback 指标；
+# /admin/bm25_status 也会读快照，但它只是只读诊断，不能污染告警。
+_COLLECT_FALLBACK_METRICS: ContextVar[bool] = ContextVar(
+    "bm25_collect_fallback_metrics", default=False
+)
+
+
+@contextmanager
+def collect_fallback_metrics():
+    """在 ensure_index 加载快照期间打开 fallback 计数（并发请求 contextvar 隔离）。"""
+    token = _COLLECT_FALLBACK_METRICS.set(True)
+    try:
+        yield
+    finally:
+        _COLLECT_FALLBACK_METRICS.reset(token)
+
+
+def _fallback(reason: str) -> None:
+    """记录一次加载失败；未处于 ensure_index 作用域时只返回 None。"""
+    if not _COLLECT_FALLBACK_METRICS.get():
+        return None
+    try:
+        from app.metrics import BM25_SNAPSHOT_FALLBACKS
+
+        BM25_SNAPSHOT_FALLBACKS.labels(reason=reason).inc()
+    except Exception:
+        logger.debug("bm25 fallback metric update failed", exc_info=True)
+    return None
 
 
 @dataclass
@@ -103,18 +134,21 @@ async def load_snapshot(db: AsyncSession) -> Optional[BM25Snapshot]:
         row = result.scalar_one_or_none()
     except Exception as e:
         logger.warning(f"读 BM25 快照失败，fallback 全量重建：{e!r}")
-        return None
+        return _fallback("load_error")
 
     if row is None or not row.state:
-        return None
+        return _fallback("missing")
 
     state = row.state
+    if not isinstance(state, dict):
+        logger.warning("BM25 快照 state 不是对象，fallback 全量重建")
+        return _fallback("parse_error")
     if state.get("version") != SCHEMA_VERSION:
         logger.warning(
             f"BM25 快照版本 {state.get('version')} 不兼容（期望 {SCHEMA_VERSION}），"
             f"fallback 全量重建"
         )
-        return None
+        return _fallback("version_mismatch")
 
     # chunk_count 一致性校验（数据库实际行数 vs 快照里的 chunk 数）
     try:
@@ -127,14 +161,14 @@ async def load_snapshot(db: AsyncSession) -> Optional[BM25Snapshot]:
     except Exception:
         # 校验失败不阻塞，业务路径容错
         logger.exception("BM25 快照校验失败（count 查询异常），fallback 全量重建")
-        return None
+        return _fallback("load_error")
 
     if actual_count != row.chunk_count:
         logger.warning(
             f"BM25 快照与数据库脱钩（DB 实际 {actual_count} chunks vs 快照 {row.chunk_count}），"
             f"fallback 全量重建"
         )
-        return None
+        return _fallback("count_mismatch")
 
     # 反序列化各字段（chunk_ids 用 list 而非 set，便于 JSON）
     try:
@@ -175,7 +209,7 @@ async def load_snapshot(db: AsyncSession) -> Optional[BM25Snapshot]:
             }
     except (KeyError, ValueError, TypeError, AttributeError) as e:
         logger.exception(f"BM25 快照反序列化字段缺失/类型错：{e!r}")
-        return None
+        return _fallback("parse_error")
 
     logger.info(
         f"BM25 快照加载成功：{len(chunk_ids)} chunks / "

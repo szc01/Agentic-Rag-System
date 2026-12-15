@@ -21,6 +21,26 @@ jieba.setLogLevel(logging.WARNING)
 # RRF 融合常数（经典取值 60）
 RRF_K = 60
 
+
+def _record_rerank_request(result: str) -> None:
+    """Reranker 结果计数（低基数 label：ok/fallback/error）。"""
+    try:
+        from app.metrics import RERANK_REQUESTS
+
+        RERANK_REQUESTS.labels(result=result).inc()
+    except Exception:
+        logger.debug("rerank metric update failed", exc_info=True)
+
+
+def _record_reranker_fallback(reason: str) -> None:
+    """Reranker 实际降级计数（低基数 label：timeout/error）。"""
+    try:
+        from app.metrics import RERANKER_FALLBACKS
+
+        RERANKER_FALLBACKS.labels(reason=reason).inc()
+    except Exception:
+        logger.debug("reranker fallback metric update failed", exc_info=True)
+
 # 中文停用词表（BM25 分词时过滤高频虚词/代词/标点，保留内容词）
 CHINESE_STOPWORDS = frozenset({
     "的", "了", "和", "与", "或", "及", "以及", "并且", "而且", "但是", "然而",
@@ -205,9 +225,15 @@ class HybridRetriever:
             if self._index_built:
                 return
             # 0. 优先尝试 PG 快照加载（Day 9 Task 4）
-            from app.services.bm25_persistence import load_snapshot, apply_snapshot, save_snapshot
+            from app.services.bm25_persistence import (
+                apply_snapshot,
+                collect_fallback_metrics,
+                load_snapshot,
+                save_snapshot,
+            )
 
-            snap = await load_snapshot(db)
+            with collect_fallback_metrics():
+                snap = await load_snapshot(db)
             if snap is not None:
                 apply_snapshot(self, snap)
                 return
@@ -1034,6 +1060,7 @@ class HybridRetriever:
                 self._rerank_results(query, rerank_in),
                 timeout=self.rerank_timeout,
             )
+            _record_rerank_request("ok")
             return reranked[:k]
         except asyncio.TimeoutError:
             logger.warning(
@@ -1041,17 +1068,23 @@ class HybridRetriever:
                 f"降级到粗排 top{k}"
             )
             if self.rerank_fallback_on_timeout:
+                _record_rerank_request("fallback")
+                _record_reranker_fallback("timeout")
                 # 回退：按粗排 final_score 取 top-k（不标注 rerank_score=0，便于排查超时）
                 for r in candidates:
                     r.rerank_score = 0.0
                 return sorted(candidates, key=lambda x: x.final_score, reverse=True)[:k]
+            _record_rerank_request("error")
             raise
         except Exception as e:
             logger.error(f"Reranker 异常：{e!r}，降级到粗排 top{k}")
             if self.rerank_fallback_on_timeout:
+                _record_rerank_request("fallback")
+                _record_reranker_fallback("error")
                 for r in candidates:
                     r.rerank_score = 0.0
                 return sorted(candidates, key=lambda x: x.final_score, reverse=True)[:k]
+            _record_rerank_request("error")
             raise
 
     @staticmethod

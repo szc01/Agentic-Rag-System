@@ -43,7 +43,11 @@ from app.database import AsyncSessionLocal
 from app.models.document import Document
 from app.models.ingestion_job import IngestionJob
 from app.models.report import Report
-from app.services.ingestion_jobs import run_ingestion_job
+from app.services.ingestion_jobs import (
+    _transition_job,
+    refresh_ingestion_job_metrics,
+    run_ingestion_job,
+)
 from app.utils.time import utc_now_naive
 
 logger = logging.getLogger(__name__)
@@ -101,7 +105,7 @@ async def recover_ingestion_jobs(
         max_attempts = int(job.max_attempts or 0)
         if attempts >= max_attempts:
             # 僵尸任务：重启中断后再没有重试额度，必须收敛到终态而不是继续挂着
-            job.status = "failed"
+            _transition_job(job, "failed")
             job.error = ZOMBIE_JOB_ERROR
             document = await _load_document(db, job.document_id)
             # 只修「没 ready」的文档：已 ready 的不能被一次重启恢复打回 error
@@ -114,13 +118,17 @@ async def recover_ingestion_jobs(
             )
             continue
 
-        job.status = "queued"
+        _transition_job(job, "queued")
         job.error = None
         schedule(job.id)
         recovered.append(job.id)
 
     # 整个函数只提交一次（既有测试与调用方都依赖这一语义）
     await db.commit()
+
+    # 恢复是「状态可能被重启打断」的场景：提交后按数据库实际计数校准 gauge，
+    # 避免进程内增减与重启前残留不一致。失败只记 debug，不影响恢复结果。
+    await refresh_ingestion_job_metrics(db)
 
     logger.info(
         "入库任务恢复：可恢复 %s 条，僵尸收敛 %s 条", len(recovered), len(failed)

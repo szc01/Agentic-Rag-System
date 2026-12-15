@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import time
 import uuid
 from typing import Literal
 
@@ -21,6 +22,32 @@ logger = logging.getLogger(__name__)
 
 # 最大自循环次数（Critic 每轮 +1，达到上限强制去 Synthesizer）
 MAX_ITERATIONS = 3
+
+
+def _observe_stage(stage: str, started_at: float) -> None:
+    """记录 Agent 阶段耗时；指标失败不能影响主流程。"""
+    try:
+        from app.metrics import STAGE_DURATION
+
+        STAGE_DURATION.labels(stage=stage).observe(time.perf_counter() - started_at)
+    except Exception:
+        logger.debug("stage metric update failed", exc_info=True)
+
+
+def _observe_critic_iterations(iterations) -> None:
+    """Agentic 查询/报告结束时 observe 最终 Critic 轮数；普通单轮搜索不走这里。"""
+    try:
+        value = int(iterations or 0)
+    except (TypeError, ValueError):
+        value = 0
+    if value <= 0:
+        return
+    try:
+        from app.metrics import CRITIC_ITERATIONS
+
+        CRITIC_ITERATIONS.observe(value)
+    except Exception:
+        logger.debug("critic iterations metric update failed", exc_info=True)
 
 # F12：每个子查询的检索条数（与 REST Query(ge=1, le=20) / MCP 钳制口径一致）
 DEFAULT_TOP_K = 5
@@ -97,17 +124,21 @@ def _merge_suggested_queries(
 
 async def planner_node(state: GraphState) -> dict:
     """Node 1: Planner — 问题分解"""
-    logger.info("=== [Planner] 开始 ===")
-    sub_queries = await planner_agent.plan(
-        state["question"],
-        history=state.get("history", []),
-    )
-    return {
-        "plan": sub_queries,
-        "current_query_index": 0,
-        "retrieved_chunks": [],
-        "iterations": 0,
-    }
+    started_at = time.perf_counter()
+    try:
+        logger.info("=== [Planner] 开始 ===")
+        sub_queries = await planner_agent.plan(
+            state["question"],
+            history=state.get("history", []),
+        )
+        return {
+            "plan": sub_queries,
+            "current_query_index": 0,
+            "retrieved_chunks": [],
+            "iterations": 0,
+        }
+    finally:
+        _observe_stage("planning", started_at)
 
 
 async def retrieval_node(state: GraphState, config: RunnableConfig) -> dict:
@@ -115,15 +146,19 @@ async def retrieval_node(state: GraphState, config: RunnableConfig) -> dict:
 
     db 会话通过 graph 的 configurable 注入（避免把活动连接塞进 state 被 checkpoint）。
     """
-    logger.info("=== [Retrieval] 开始 ===")
-    db = None
-    if config and config.get("configurable"):
-        db = config["configurable"].get("db")
-    if not db:
-        logger.warning("Retrieval: 未注入 db session，跳过实际检索")
-        return {"current_query_index": state.get("current_query_index", 0) + 1}
+    started_at = time.perf_counter()
+    try:
+        logger.info("=== [Retrieval] 开始 ===")
+        db = None
+        if config and config.get("configurable"):
+            db = config["configurable"].get("db")
+        if not db:
+            logger.warning("Retrieval: 未注入 db session，跳过实际检索")
+            return {"current_query_index": state.get("current_query_index", 0) + 1}
 
-    return await retrieval_agent.retrieve(state, db)
+        return await retrieval_agent.retrieve(state, db)
+    finally:
+        _observe_stage("retrieval", started_at)
 
 
 async def critic_node(state: GraphState) -> dict:
@@ -131,38 +166,46 @@ async def critic_node(state: GraphState) -> dict:
 
     F11：迭代上限由本节点（编排层）统一强制；Critic 自己只做判断。
     """
-    logger.info("=== [Critic] 开始 ===")
-    result = await critic_agent.critique(state)
+    started_at = time.perf_counter()
+    try:
+        logger.info("=== [Critic] 开始 ===")
+        result = await critic_agent.critique(state)
 
-    # 每次经过 Critic 迭代计数 +1
-    new_iterations = state.get("iterations", 0) + 1
-    result["iterations"] = new_iterations
+        # 每次经过 Critic 迭代计数 +1
+        new_iterations = state.get("iterations", 0) + 1
+        result["iterations"] = new_iterations
 
-    verdict = result["critic_verdict"]
+        verdict = result["critic_verdict"]
 
-    # 防死循环：达到上限强制标记充分（Critic 已不再自己兜底，这里是唯一权威出口之一）
-    max_iterations = state.get("max_iterations", MAX_ITERATIONS)
-    if new_iterations >= max_iterations:
-        verdict.sufficient = True
-        verdict.reasoning += f" [强制终止：已达 {max_iterations} 轮]"
+        # 防死循环：达到上限强制标记充分（Critic 已不再自己兜底，这里是唯一权威出口之一）
+        max_iterations = state.get("max_iterations", MAX_ITERATIONS)
+        if new_iterations >= max_iterations:
+            verdict.sufficient = True
+            verdict.reasoning += f" [强制终止：已达 {max_iterations} 轮]"
 
-    # 不充分 → 追加**去重后**的建议查询，让 retrieval 再跑一轮
-    if not verdict.sufficient:
-        extra = _merge_suggested_queries(state.get("plan", []), verdict.suggested_queries)
-        if extra:
-            result["plan"] = list(state.get("plan", [])) + extra
-            logger.info(f"→ 追加 {len(extra)} 个补充子查询: {[s.query for s in extra]}")
+        # 不充分 → 追加**去重后**的建议查询，让 retrieval 再跑一轮
+        if not verdict.sufficient:
+            extra = _merge_suggested_queries(state.get("plan", []), verdict.suggested_queries)
+            if extra:
+                result["plan"] = list(state.get("plan", [])) + extra
+                logger.info(f"→ 追加 {len(extra)} 个补充子查询: {[s.query for s in extra]}")
 
-    return result
+        return result
+    finally:
+        _observe_stage("critic", started_at)
 
 
 async def synthesizer_node(state: GraphState) -> dict:
     """Node 4: Synthesizer — 综合生成答案（报告模式下输出结构化调研报告）"""
-    logger.info("=== [Synthesizer] 开始 ===")
-    if state.get("report_mode"):
-        logger.info("Synthesizer: 报告模式")
-        return await synthesizer_agent.synthesize_report(state)
-    return await synthesizer_agent.synthesize(state)
+    started_at = time.perf_counter()
+    try:
+        logger.info("=== [Synthesizer] 开始 ===")
+        if state.get("report_mode"):
+            logger.info("Synthesizer: 报告模式")
+            return await synthesizer_agent.synthesize_report(state)
+        return await synthesizer_agent.synthesize(state)
+    finally:
+        _observe_stage("synthesis", started_at)
 
 
 # ── 条件边函数 ────────────────────────────────
@@ -391,6 +434,7 @@ async def _invoke_graph(
         },
         config=config,
     )
+    _observe_critic_iterations(final_state.get("iterations"))
 
     # 把本轮问答写回 checkpointer
     await _save_session_turn(
@@ -574,7 +618,11 @@ async def run_agentic_query_stream(
 
     # ── Planner ──────────────────────────────
     yield {"type": "status", "stage": "planning"}
-    plan = await planner_agent.plan(question, history=history)
+    planning_started = time.perf_counter()
+    try:
+        plan = await planner_agent.plan(question, history=history)
+    finally:
+        _observe_stage("planning", planning_started)
     yield {
         "type": "status",
         "stage": "planned",
@@ -612,7 +660,11 @@ async def run_agentic_query_stream(
                 ),
                 "filters": filters_state,
             }
-            update = await retrieval_agent.retrieve(state, db)
+            retrieval_started = time.perf_counter()
+            try:
+                update = await retrieval_agent.retrieve(state, db)
+            finally:
+                _observe_stage("retrieval", retrieval_started)
             retrieved_chunks = update.get("retrieved_chunks", retrieved_chunks)
             current_idx = update.get("current_query_index", current_idx + 1)
             yield {
@@ -635,7 +687,11 @@ async def run_agentic_query_stream(
             "access_scope": access_scope.to_dict() if access_scope else None,
             "filters": filters_state,
         }
-        critic_result = await critic_agent.critique(state)
+        critic_started = time.perf_counter()
+        try:
+            critic_result = await critic_agent.critique(state)
+        finally:
+            _observe_stage("critic", critic_started)
         critic_verdict = critic_result["critic_verdict"]
         iterations += 1
 
@@ -677,11 +733,17 @@ async def run_agentic_query_stream(
         "filters": filters_state,
     }
     synth_result = None
-    async for kind, payload in synthesizer_agent.synthesize_stream(final_state):
-        if kind == "token":
-            yield {"type": "token", "content": payload}
-        else:
-            synth_result = payload
+    synthesis_started = time.perf_counter()
+    try:
+        async for kind, payload in synthesizer_agent.synthesize_stream(final_state):
+            if kind == "token":
+                yield {"type": "token", "content": payload}
+            else:
+                synth_result = payload
+    finally:
+        _observe_stage("synthesis", synthesis_started)
+
+    _observe_critic_iterations(iterations)
 
     latency_ms = int((time.time() - start_time) * 1000)
 

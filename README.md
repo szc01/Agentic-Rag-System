@@ -12,7 +12,7 @@
 | 端到端 QA | 66 条：正确率 **100%**、引用校验通过率 **100%**、P50 **5.35s**、平均成本 **¥0.0166/次**（本次关闭 Reranker） |
 | 性能治理 | Reranker 超时降级使 P99 从 3.13s → **1.63s**；BM25 快照冷启动提速 **~70×**（838ms→25ms） |
 | 安全隔离 | 租户/所有者过滤覆盖文档、BM25、向量检索、反馈、报告与看板；PII 脱敏与注入检测 |
-| 测试覆盖 | **857** 个 pytest 用例（含权限隔离、PII、注入、引用伪造、任务重试、元数据过滤、MCP 端到端） |
+| 测试覆盖 | **885** 个 pytest 用例（含权限隔离、PII、注入、引用伪造、任务重试、元数据过滤、MCP 端到端） |
 | 评测体系 | **110** 条检索题 + **66** 条端到端 QA + 切分策略对比 + RAGAS + 性能基准 |
 
 ## 技术栈
@@ -31,7 +31,7 @@
 
 - **工具集成安全隔离**：MCP 端点加 ASGI 鉴权中间件（复用业务侧令牌校验），会话 ID 加调用方归属前缀实现物理隔离；核心能力以标准 MCP 工具暴露（Streamable HTTP + stdio 双通道），外部 Agent 可发现并调用。
 
-- **可量化评测体系**：自建 110 条检索题 + 66 条端到端 QA，执行四组消融、切分策略对比、RAGAS、答案正确率、引用准确率、延迟和成本评测；843 个 pytest 用例覆盖检索降级、流式事件、权限隔离、PII、注入与 MCP 工具。
+- **可量化评测体系**：自建 110 条检索题 + 66 条端到端 QA，执行四组消融、切分策略对比、RAGAS、答案正确率、引用准确率、延迟和成本评测；885 个 pytest 用例覆盖检索降级、流式事件、权限隔离、PII、注入与 MCP 工具。
 
 - **租户/所有者数据隔离**：`tenant_id + owner_id` 下推到文档 CRUD、BM25 候选、pgvector WHERE、引用回填、反馈、报告和看板；用户 B 无法搜索、删除或反馈用户 A 的文档。
 
@@ -189,7 +189,7 @@ pip install -r requirements.txt -r requirements-dev.txt   # ruff / mypy / pre-co
 ruff check backend/app backend/tests backend/scripts      # 当前 0 error
 python -m mypy                                            # 只检查 pyproject.toml 固定范围
 pre-commit install && pre-commit run --all-files
-cd backend && python -m pytest tests/ -q                  # 857 passed
+cd backend && python -m pytest tests/ -q                  # 885 passed
 ```
 
 - **Ruff**：`target-version = "py310"`（本地 3.10，Docker/CI 3.11），启用
@@ -589,10 +589,10 @@ Critic 摘要展示条数同样来自配置 `CRITIC_MAX_CHUNKS`（默认 20）�
 
 ### 日志、指标与告警
 
-- JSON 结构化日志包含 `request_id`、method/path、状态码和完整耗时（含 SSE）；
+- **request_id 贯穿**：`RequestTimingMiddleware` 用 `contextvars` 在请求进入时设置 id、响应结束 `finally` 复位；根日志 handler 的 filter 自动给所有模块（检索/LLM/Agent/业务 API）补同一个 `request_id`，JSON 输出含该字段、text 输出含 `request_id=...`。显式 `extra={"request_id": ...}` 优先；SSE 长流式请求全程保持同一 id，并发请求互不串号；无请求上下文时 JSON 省略该字段、text 不输出该片段。stdio MCP 的日志显式写 stderr，不污染 JSON-RPC stdout。
 - `/api/ready` 实际执行数据库 `SELECT 1`；
-- `/metrics` 暴露请求量、延迟直方图、检索结果、入库任务、LLM token 和人民币成本；
-- `monitoring/alerts.yml` 覆盖 5xx 比例、P95 延迟、入库失败和成本突增；
+- `/metrics` 暴露请求量、延迟直方图、检索结果、入库任务、LLM token/人民币成本，以及 F31 新增的 Reranker 降级、BM25 快照 fallback、Critic 迭代轮数、Agent 阶段耗时、LLM 调用结果和入库积压；抓取 `/metrics` 不查询数据库。
+- `monitoring/alerts.yml` 在原有 5xx 比例、P95 延迟、入库失败、成本突增之外，新增 Reranker 降级率 >10%、LLM 降级率 >20%、BM25 非 missing fallback、queued 积压 >10 四条告警。
 - Prometheus 与 Alertmanager 已包含在 `docker-compose.yml` 中。
 
 ### MCP 工具集成
@@ -608,8 +608,8 @@ Critic 摘要展示条数同样来自配置 `CRITIC_MAX_CHUNKS`（默认 20）�
 
 ```bash
 cd backend
-../.venv/Scripts/python.exe -m pytest tests/ -q                   # 843 passed
-../.venv/Scripts/python.exe -m pytest tests/ -q -m "not subprocess"  # 747 passed, 4 deselected
+../.venv/Scripts/python.exe -m pytest tests/ -q                   # 885 passed
+../.venv/Scripts/python.exe -m pytest tests/ -q -m "not subprocess"  # 881 passed, 4 deselected
 ```
 
 4 个 subprocess 用例启动真实子进程验证 stdio 协议握手、无 RuntimeWarning、客户端实际收到的错误文案。
@@ -647,13 +647,15 @@ agentic-rag-system/
 │   │   ├── security_guard.py    # PII + 提示词注入防护
 │   │   ├── usage.py             # token / 人民币成本
 │   │   ├── metrics.py           # Prometheus 指标
+│   │   ├── middleware.py        # request_id + 全请求耗时
+│   │   ├── request_context.py   # request_id contextvar
 │   │   ├── security.py          # bcrypt + JWT + 鉴权依赖
 │   │   ├── config.py            # pydantic-settings 配置
 │   │   └── database.py          # 异步引擎 / 会话 / 建表建索引
 │   ├── alembic/                 # 版本化迁移
 │   ├── scripts/                 # retrieval / ragas / end-to-end / chunking / benchmark
 │   ├── static/                  # 前端 SPA
-│   ├── tests/                   # 843 pytest 用例
+│   ├── tests/                   # 885 pytest 用例
 │   └── output/                  # 评测结果
 ├── backend/Dockerfile           # 应用镜像
 ├── monitoring/                  # Prometheus / Alertmanager

@@ -24,6 +24,62 @@ def _record_job_metric(outcome: str) -> None:
         pass
 
 
+_PENDING_STATUSES = ("queued", "running")
+
+
+def _adjust_pending(status: str | None, delta: int) -> None:
+    """调整 queued/running 积压 gauge；终态或未知状态不处理。"""
+    if status not in _PENDING_STATUSES or not delta:
+        return
+    try:
+        from app.metrics import INGESTION_JOBS_PENDING
+
+        INGESTION_JOBS_PENDING.labels(status=status).inc(delta)
+    except Exception:
+        logger.debug("ingestion pending metric update failed", exc_info=True)
+
+
+def _transition_job(job, new_status: str) -> None:
+    """更新任务状态并同步积压 gauge（旧状态 -1、新状态 +1）。"""
+    old_status = getattr(job, "status", None)
+    if old_status == new_status:
+        return
+    _adjust_pending(old_status, -1)
+    _adjust_pending(new_status, 1)
+    job.status = new_status
+
+
+async def _refresh_pending_counts(db) -> None:
+    from sqlalchemy import func, select
+
+    result = await db.execute(
+        select(IngestionJob.status, func.count(IngestionJob.id)).group_by(
+            IngestionJob.status
+        )
+    )
+    rows = result.all()
+    counts: dict[str, int] = {}
+    for status, count in rows:
+        if status in _PENDING_STATUSES:
+            counts[str(status)] = int(count)
+    from app.metrics import INGESTION_JOBS_PENDING
+
+    for status in _PENDING_STATUSES:
+        INGESTION_JOBS_PENDING.labels(status=status).set(counts.get(status, 0))
+
+
+async def refresh_ingestion_job_metrics(db=None) -> None:
+    """按数据库实际状态校准 queued/running gauge；失败只记 debug，不阻塞业务。"""
+    try:
+        if db is None:
+            async with AsyncSessionLocal() as session:
+                await _refresh_pending_counts(session)
+        else:
+            await _refresh_pending_counts(db)
+    except Exception:
+        logger.debug("刷新入库积压指标失败（忽略）", exc_info=True)
+
+
 async def enqueue_ingestion_job(
     db,
     document_id: int,
@@ -38,6 +94,7 @@ async def enqueue_ingestion_job(
     db.add(job)
     await db.commit()
     await db.refresh(job)
+    _adjust_pending("queued", 1)
     return job
 
 
@@ -55,7 +112,7 @@ async def run_ingestion_job(job_id: int) -> None:
 
         while job.attempts < job.max_attempts:
             job.attempts += 1
-            job.status = "running"
+            _transition_job(job, "running")
             job.error = None
             await db.commit()
 
@@ -64,7 +121,7 @@ async def run_ingestion_job(job_id: int) -> None:
                 if doc is None:
                     raise RuntimeError("文档已删除")
                 await ingestion_service.ingest_document(db, doc.id)
-                job.status = "succeeded"
+                _transition_job(job, "succeeded")
                 job.error = None
                 await db.commit()
                 _record_job_metric("succeeded")
@@ -78,7 +135,7 @@ async def run_ingestion_job(job_id: int) -> None:
                 if job is None:
                     return
                 job.error = f"{type(exc).__name__}: {exc}"
-                job.status = "failed"
+                _transition_job(job, "failed")
                 doc = await db.get(Document, job.document_id)
                 if doc is not None:
                     doc.status = "error"
@@ -103,7 +160,7 @@ async def run_ingestion_job(job_id: int) -> None:
                     job.max_attempts,
                 )
                 if job.attempts >= job.max_attempts:
-                    job.status = "failed"
+                    _transition_job(job, "failed")
                     doc = await db.get(Document, job.document_id)
                     if doc is not None:
                         doc.status = "error"
@@ -111,7 +168,7 @@ async def run_ingestion_job(job_id: int) -> None:
                     _record_job_metric("failed")
                     return
 
-                job.status = "queued"
+                _transition_job(job, "queued")
                 await db.commit()
                 delay = settings.ingestion_retry_base_seconds * (2 ** (job.attempts - 1))
                 await asyncio.sleep(delay)

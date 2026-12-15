@@ -26,7 +26,7 @@ from typing import Any, AsyncIterator, Callable, Optional
 from langchain_openai import ChatOpenAI
 
 from app.config import settings
-from app.metrics import LLM_FALLBACKS
+from app.metrics import LLM_FALLBACKS, LLM_REQUESTS
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +35,20 @@ REASON_CIRCUIT_OPEN = "circuit_open"
 REASON_TIMEOUT = "timeout"
 REASON_ERROR = "error"
 _VALID_REASONS = (REASON_CIRCUIT_OPEN, REASON_TIMEOUT, REASON_ERROR)
+
+# F31：LLM 调用结果指标只允许固定 role/result，未知角色不计数，避免高基数。
+_VALID_LLM_ROLES = ("planner", "critic", "synthesizer", "enhancer")
+_VALID_LLM_RESULTS = ("success", "failure", "circuit_open")
+
+
+def _record_llm_request(role: str, result: str) -> None:
+    """记录一次 LLM 调用结果；非法 label 静默跳过（观察失败不能影响业务）。"""
+    if role not in _VALID_LLM_ROLES or result not in _VALID_LLM_RESULTS:
+        return
+    try:
+        LLM_REQUESTS.labels(role=role, result=result).inc()
+    except Exception:
+        logger.debug("llm request metric update failed", exc_info=True)
 
 
 class LLMCircuitOpenError(RuntimeError):
@@ -179,15 +193,21 @@ async def guarded_ainvoke(
     ``asyncio.CancelledError`` 原样抛出且不记账。
     """
     breaker = breaker or llm_circuit_breaker
-    breaker.before_call(role)
+    try:
+        breaker.before_call(role)
+    except LLMCircuitOpenError:
+        _record_llm_request(role, REASON_CIRCUIT_OPEN)
+        raise
     try:
         response = await llm.ainvoke(messages)
     except asyncio.CancelledError:
         raise
     except Exception:
+        _record_llm_request(role, "failure")
         breaker.record_failure()
         raise
     breaker.record_success()
+    _record_llm_request(role, "success")
     return response
 
 
@@ -204,13 +224,18 @@ async def guarded_astream(
     熔断检查发生在第一次取 chunk 之前（早于任何真实请求）。
     """
     breaker = breaker or llm_circuit_breaker
-    breaker.before_call(role)
+    try:
+        breaker.before_call(role)
+    except LLMCircuitOpenError:
+        _record_llm_request(role, REASON_CIRCUIT_OPEN)
+        raise
 
     try:
         iterator = llm.astream(messages)
     except asyncio.CancelledError:
         raise
     except Exception:
+        _record_llm_request(role, "failure")
         breaker.record_failure()
         raise
 
@@ -222,11 +247,13 @@ async def guarded_astream(
     except asyncio.CancelledError:
         raise
     except Exception:
+        _record_llm_request(role, "failure")
         breaker.record_failure()
         raise
     finally:
         if completed:
             breaker.record_success()
+            _record_llm_request(role, "success")
 
 
 # ── 降级可观测 ───────────────────────────────────

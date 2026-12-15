@@ -40,3 +40,45 @@ groups:
           severity: warning
         annotations:
           summary: "Estimated LLM cost exceeded 50 CNY in one hour"
+
+      # ── F31：降级率 / 快照 fallback / 入库积压 ──────────────
+      - alert: RerankerFallbackRateHigh
+        expr: |
+          sum(rate(rag_rerank_requests_total{result="fallback"}[5m]))
+          /
+          clamp_min(sum(rate(rag_rerank_requests_total[5m])), 0.001)
+          > 0.10
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Reranker fallback rate is above 10% for 10 minutes"
+
+      - alert: LlmFallbackRateHigh
+        expr: |
+          sum(rate(rag_llm_fallbacks_total[5m]))
+          /
+          clamp_min(sum(rate(rag_llm_requests_total[5m])), 0.001)
+          > 0.20
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "LLM fallback rate is above 20% for 10 minutes"
+
+      - alert: Bm25SnapshotFallback
+        expr: |
+          increase(rag_bm25_snapshot_fallbacks_total{reason!="missing"}[15m]) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "BM25 snapshot fell back for a non-missing reason in the last 15 minutes"
+
+      - alert: IngestionQueueBacklog
+        expr: rag_ingestion_jobs_pending{status="queued"} > 10
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "More than 10 ingestion jobs have been queued for 10 minutes"

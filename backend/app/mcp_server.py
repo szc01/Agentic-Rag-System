@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import sys
 
 from fastapi import HTTPException
 from mcp.server.mcpserver import Context, MCPServer
@@ -421,6 +422,10 @@ def get_mcp_app():
 
 if __name__ == "__main__":
     # stdio 模式：本地 MCP 客户端（Claude Desktop 等）直接执行本模块即可接入
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+        stream=sys.stderr,
+    )
     logger.info("MCP Server（stdio 模式）启动: %s v%s", settings.mcp_name, settings.mcp_version)
     asyncio.run(mcp.run_stdio_async())

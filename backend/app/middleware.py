@@ -15,6 +15,8 @@ import uuid
 
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from app.request_context import reset_request_id, set_request_id
+
 logger = logging.getLogger("access")
 
 
@@ -77,9 +79,14 @@ class RequestTimingMiddleware:
                 log()
             await send(message)
 
+        token = set_request_id(request_id)
         try:
-            await self.app(scope, receive, send_wrapper)
+            try:
+                await self.app(scope, receive, send_wrapper)
+            finally:
+                # 响应中途异常 / 客户端断连时也留痕
+                if not logged:
+                    log()
         finally:
-            # 响应中途异常 / 客户端断连时也留痕
-            if not logged:
-                log()
+            # 必须配对复位：否则下一个请求（或同进程的后台任务）会串到旧 id
+            reset_request_id(token)
