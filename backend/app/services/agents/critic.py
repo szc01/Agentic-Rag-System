@@ -140,12 +140,17 @@ class CriticAgent:
         return {"critic_verdict": verdict}
 
     def _summarize_chunks(self, chunks: list[dict]) -> str:
-        """将检索结果压缩为摘要（控制 token 消耗）"""
+        """将检索结果压缩为摘要（控制 token 消耗）
+
+        F10：展示条数来自 ``settings.critic_max_chunks``（调用时读取），
+        「还有 N 条未展示」按实际上限计算。
+        """
         if not chunks:
             return "（暂无检索结果）"
 
+        limit = int(settings.critic_max_chunks)
         summaries = []
-        for i, ch in enumerate(chunks[:15]):  # 最多展示前 15 条
+        for i, ch in enumerate(chunks[:limit]):
             content = ch.get("content", "")[:200]
             source = ch.get("document_title", "未知文档")
             score = ch.get("scores", {}).get("final", 0)
@@ -155,8 +160,8 @@ class CriticAgent:
                 + wrap_untrusted_document(i + 1, source, content + "...")
             )
 
-        if len(chunks) > 15:
-            summaries.append(f"\n... 还有 {len(chunks) - 15} 条未展示")
+        if len(chunks) > limit:
+            summaries.append(f"\n... 还有 {len(chunks) - limit} 条未展示")
 
         return "\n\n".join(summaries)
 

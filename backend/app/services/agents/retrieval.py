@@ -104,14 +104,71 @@ class RetrievalAgent:
         ]
 
         existing = state.get("retrieved_chunks", [])
-        updated_chunks = existing + chunk_dicts
+        updated_chunks = self._merge_chunks(existing, chunk_dicts)
 
-        logger.info(f"  → 检索到 {len(chunk_dicts)} 条片段（累计 {len(updated_chunks)} 条）")
+        logger.info(
+            f"  → 检索到 {len(chunk_dicts)} 条片段，"
+            f"去重/预算后累计 {len(updated_chunks)} 条"
+        )
 
         return {
             "retrieved_chunks": updated_chunks,
             "current_query_index": idx + 1,  # 推进到下一个子查询
         }
+
+    # ── F10：合并 = 去重 → 排序 → 条数上限 → 字符预算 ──
+    @staticmethod
+    def _final_score(chunk: dict) -> float:
+        """取 scores.final（缺失/非数值一律按 0 处理，不让脏数据把排序打挂）。"""
+        try:
+            return float((chunk.get("scores") or {}).get("final", 0) or 0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    def _merge_chunks(self, existing: list[dict], incoming: list[dict]) -> list[dict]:
+        """把「已有 + 新检索」合并成受预算约束的 retrieved_chunks。
+
+        1. **按 chunk_id 去重**：同一 chunk_id 只留 ``scores.final`` 更高的一条；
+           分数相等时保留先到者（已有记录优先）。胜出记录整体保留（sub_query /
+           sub_query_index / metadata 等字段都来自胜出那条），不改动 chunk dict 结构。
+        2. 按 ``scores.final`` 降序（稳定排序，分数相同保持先到顺序）。
+        3. 按 ``agentic_max_chunks`` 截断。
+        4. 按累计 ``len(content)`` 对照 ``agentic_max_context_chars`` 截断：
+           从高分到低分累加，加入下一条会超预算就停；**至少保留已选中的第一条**
+           （单条就超预算时也不能让 retrieved_chunks 变空）。
+
+        注意：这里不改检索本身的 ``top_k=5``（那是 F12 的范围）。
+        """
+        max_chunks = int(settings.agentic_max_chunks)
+        max_chars = int(settings.agentic_max_context_chars)
+
+        merged: list[dict] = []
+        index_by_chunk_id: dict = {}
+        for ch in list(existing or []) + list(incoming or []):
+            key = ch.get("chunk_id")
+            if key is None:
+                # 没有 chunk_id 的记录无法判定重复，原样保留
+                merged.append(ch)
+                continue
+            pos = index_by_chunk_id.get(key)
+            if pos is None:
+                index_by_chunk_id[key] = len(merged)
+                merged.append(ch)
+            elif self._final_score(ch) > self._final_score(merged[pos]):
+                merged[pos] = ch  # 严格更高分才替换；相等保留先到者
+
+        ranked = sorted(merged, key=self._final_score, reverse=True)
+
+        selected: list[dict] = []
+        total_chars = 0
+        for ch in ranked[: max(0, max_chunks)]:
+            length = len(ch.get("content") or "")
+            if selected and total_chars + length > max_chars:
+                break
+            selected.append(ch)
+            total_chars += length
+
+        return selected
 
 
 # 全局单例

@@ -372,6 +372,17 @@ python scripts/eval_end_to_end.py --limit 66
 - 降级由各 Agent 决定（Planner 退回单条原始查询、Critic 跳过补充检索且置信度记 0.3、Synthesizer 用已检索片段生成抽取式答案并走同一套引用强校验），并计入 `rag_llm_fallbacks_total{role,reason}`（reason 仅 `circuit_open` / `timeout` / `error`）；
 - 流式只在**首个 token 推出之前**允许降级；已经推过 token 再失败会直接抛出，由 SSE `error` 事件处理，不会用 `done` 覆盖半截答案；`CitationValidationError` 永远不被当成 LLM 故障降级。
 
+#### 检索上下文预算（去重 + 上限）
+
+多子查询会重复命中同一个 `chunk_id`，不去重就会在 prompt 里重复占位。`retrieval_agent` 合并「已有 + 新检索」时按固定顺序收敛：
+
+1. 按 `chunk_id` 去重，只保留 `scores.final` 更高的一条（分数相等保留先到者），胜出记录整体保留（`sub_query` / `sub_query_index` / `metadata` 都来自胜出那条）；
+2. 按 `scores.final` 降序；
+3. 按 `AGENTIC_MAX_CHUNKS`（默认 20）截断；
+4. 按累计 `len(content)` 对照 `AGENTIC_MAX_CONTEXT_CHARS`（默认 12000）截断：加入下一条会超预算就停，但**至少保留第一条**（单条超预算也不会让 `retrieved_chunks` 变空）。
+
+Critic 摘要展示条数同样来自配置 `CRITIC_MAX_CHUNKS`（默认 20），「还有 N 条未展示」按实际上限计算。
+
 ### PII、提示词注入与引用强校验
 
 - 文档入库前对手机号、身份证、邮箱、银行卡、API Key 等做脱敏，并记录 `pii_types`；

@@ -148,6 +148,12 @@ class Settings(BaseSettings):
     history_max_chars_per_message: int = 2000
     history_max_total_chars: int = 8000
 
+    # === 检索上下文预算（F10：去重后的条数与字符上限）===
+    # 三个值都在**调用时**读取，测试可 monkeypatch settings 验证生效。
+    agentic_max_chunks: int = 20            # state.retrieved_chunks 最多保留多少条
+    agentic_max_context_chars: int = 12000  # 累计 len(content) 的字符预算
+    critic_max_chunks: int = 20             # Critic 摘要里最多展示多少条
+
     # === 日志 / 监控 ===
     log_level: str = "INFO"
     log_format: str = "json"  # json / text
