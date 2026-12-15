@@ -11,6 +11,7 @@ from typing import Optional
 import jieba
 
 from app.config import settings
+from app.services.diversity import select_diverse_results
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +50,9 @@ class RetrievalResult:
     vector_score: float = 0.0       # 余弦相似度 (0-1)
     rerank_score: float = 0.0       # Reranker 分数 (0-1)
     final_score: float = 0.0        # 最终融合分数（RRF 归一化到 0-1）
+    # F25：MMR 多样性用的片段向量（hydrate 时从 Chunk.embedding 带入）。
+    # repr=False / compare=False：不污染既有日志与对象相等断言。
+    embedding: list[float] = field(default_factory=list, repr=False, compare=False)
 
 
 class HybridRetriever:
@@ -527,8 +531,14 @@ class HybridRetriever:
             if hypo_emb:
                 query_embedding = hypo_emb  # BM25 一路仍用原始 query 文本
 
-        # 候选集大小：启用 Reranker 时先粗排取更多候选（默认 20）再精排
-        candidate_k = max(k, self.rerank_candidates) if use_reranker else k
+        # 候选集大小：精排或多样性选择都需要比 k 更大的池子（reranker 关也要取够）
+        mmr_enabled, mmr_lambda, max_per_doc = self._diversity_config()
+        diversity_active = mmr_enabled or max_per_doc > 0
+        candidate_k = (
+            max(k, self.rerank_candidates)
+            if (use_reranker or diversity_active)
+            else k
+        )
 
         # 0. 确保 BM25 索引就绪（首次/失效后从 PG 重建）
         await self.ensure_index(db)
@@ -564,9 +574,18 @@ class HybridRetriever:
             access_scope=access_scope,
         )
 
-        # 5. Reranker 精排（对 top-N 候选重排后截断到 k）
+        # 5. Reranker 精排（返回候选池，交给后续多样性选择再截到 k）
         if use_reranker and len(results) > k:
-            results = await self._safe_rerank(query, results, k)
+            results = await self._safe_rerank(query, results, candidate_k)
+
+        # 6. 去重 / 单文档配额 / MMR
+        results = select_diverse_results(
+            results,
+            k,
+            mmr_enabled=mmr_enabled,
+            mmr_lambda=mmr_lambda,
+            max_per_document=max_per_doc,
+        )
 
         try:
             from app.metrics import RETRIEVAL_REQUESTS
@@ -589,6 +608,22 @@ class HybridRetriever:
             return False, True
         # "auto"：读配置开关
         return self.query_rewrite_enabled, self.hyde_enabled
+
+    def _diversity_config(self) -> tuple[bool, float, int]:
+        """读取去重/配额/MMR 配置并做边界钳制（调用时读取，便于测试 monkeypatch）。"""
+        enabled = bool(getattr(settings, "mmr_enabled", True))
+        try:
+            lam = float(getattr(settings, "mmr_lambda", 0.7))
+        except (TypeError, ValueError):
+            lam = 0.7
+        if not math.isfinite(lam):
+            lam = 0.7
+        lam = min(1.0, max(0.0, lam))
+        try:
+            per_doc = int(getattr(settings, "max_chunks_per_document", 2))
+        except (TypeError, ValueError):
+            per_doc = 2
+        return enabled, lam, per_doc
 
     async def _search_with_rewrite(
         self,
@@ -620,7 +655,12 @@ class HybridRetriever:
 
         variants = await query_enhancer.rewrite(query)
         use_reranker = self.reranker_enabled if reranker_enabled is None else reranker_enabled
-        candidate_k = max(k, self.rerank_candidates) if use_reranker else k
+        mmr_enabled, mmr_lambda, max_per_doc = self._diversity_config()
+        candidate_k = (
+            max(k, self.rerank_candidates)
+            if (use_reranker or mmr_enabled or max_per_doc > 0)
+            else k
+        )
 
         # F24：HyDE 只算一次，只影响「原始 query」的向量检索；BM25 文本保持原样
         original_embedding = query_embedding
@@ -659,7 +699,14 @@ class HybridRetriever:
 
         merged = self._rrf_merge_results(result_lists, candidate_k)
         if use_reranker and len(merged) > k:
-            merged = await self._safe_rerank(query, merged, k)
+            merged = await self._safe_rerank(query, merged, candidate_k)
+        merged = select_diverse_results(
+            merged,
+            k,
+            mmr_enabled=mmr_enabled,
+            mmr_lambda=mmr_lambda,
+            max_per_document=max_per_doc,
+        )
         return merged[:k]
 
     def _rrf_merge_results(
@@ -832,9 +879,26 @@ class HybridRetriever:
                 bm25_score=bm25_map.get(chunk_id, 0.0),
                 vector_score=vector_map.get(chunk_id, 0.0),
                 final_score=fused_score,
+                embedding=self._coerce_embedding(getattr(chunk, "embedding", None)),
             ))
 
         return results
+
+    @staticmethod
+    def _coerce_embedding(value) -> list[float]:
+        """把 pgvector 返回值（numpy / list）转成 float 列表；异常/非有限值一律当空。"""
+        if value is None:
+            return []
+        out: list[float] = []
+        try:
+            for item in value:
+                number = float(item)
+                if not math.isfinite(number):
+                    return []
+                out.append(number)
+        except (TypeError, ValueError):
+            return []
+        return out
 
     # ── Reranker ─────────────────────────────────────────────
 
@@ -853,7 +917,7 @@ class HybridRetriever:
         Args:
             query: 用户查询
             candidates: 粗排候选
-            k: 最终返回条数
+            k: 输出保留条数（F25 的多样性选择传入 candidate_k，以保留更大候选池）
 
         Returns:
             精排后结果；若 Reranker 超时降级则返回按 final_score 排序的粗排候选前 k 条。

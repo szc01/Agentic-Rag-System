@@ -94,6 +94,15 @@ class Settings(BaseSettings):
     embedding_cache_enabled: bool = True
     embedding_cache_ttl_seconds: int = 3600
 
+    # === 检索多样性（F25）===
+    # 同一文档的多个片段容易占满 top-k：先按 chunk_id 去重，再做单文档配额与 MMR。
+    # mmr_lambda 钳制到 [0, 1]：1 = 纯相关性，0 = 纯多样性；
+    # max_chunks_per_document <= 0 表示不限制（仍会去重）。
+    # 关闭 mmr 且配额 <= 0 时退化为旧顺序（仅保留 chunk_id 去重）。
+    mmr_enabled: bool = True
+    mmr_lambda: float = 0.7
+    max_chunks_per_document: int = 2
+
     # === JWT（开发期占位符，生产前必须改）===
     jwt_secret: str = "dev-placeholder-secret-change-before-production"
     jwt_algorithm: str = "HS256"
