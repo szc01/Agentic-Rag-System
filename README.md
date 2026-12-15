@@ -12,7 +12,7 @@
 | 端到端 QA | 66 条：正确率 **100%**、引用校验通过率 **100%**、P50 **5.35s**、平均成本 **¥0.0166/次**（本次关闭 Reranker） |
 | 性能治理 | Reranker 超时降级使 P99 从 3.13s → **1.63s**；BM25 快照冷启动提速 **~70×**（838ms→25ms） |
 | 安全隔离 | 租户/所有者过滤覆盖文档、BM25、向量检索、反馈、报告与看板；PII 脱敏与注入检测 |
-| 测试覆盖 | **214** 个 pytest 用例（含权限隔离、PII、注入、引用伪造、任务重试、MCP 端到端） |
+| 测试覆盖 | **570** 个 pytest 用例（含权限隔离、PII、注入、引用伪造、任务重试、MCP 端到端） |
 | 评测体系 | **110** 条检索题 + **66** 条端到端 QA + 切分策略对比 + RAGAS + 性能基准 |
 
 ## 技术栈
@@ -31,7 +31,7 @@
 
 - **工具集成安全隔离**：MCP 端点加 ASGI 鉴权中间件（复用业务侧令牌校验），会话 ID 加调用方归属前缀实现物理隔离；核心能力以标准 MCP 工具暴露（Streamable HTTP + stdio 双通道），外部 Agent 可发现并调用。
 
-- **可量化评测体系**：自建 110 条检索题 + 66 条端到端 QA，执行四组消融、切分策略对比、RAGAS、答案正确率、引用准确率、延迟和成本评测；214 个 pytest 用例覆盖检索降级、流式事件、权限隔离、PII、注入与 MCP 工具。
+- **可量化评测体系**：自建 110 条检索题 + 66 条端到端 QA，执行四组消融、切分策略对比、RAGAS、答案正确率、引用准确率、延迟和成本评测；570 个 pytest 用例覆盖检索降级、流式事件、权限隔离、PII、注入与 MCP 工具。
 
 - **租户/所有者数据隔离**：`tenant_id + owner_id` 下推到文档 CRUD、BM25 候选、pgvector WHERE、引用回填、反馈、报告和看板；用户 B 无法搜索、删除或反馈用户 A 的文档。
 
@@ -155,6 +155,17 @@ pip install -r requirements.txt
 - 四个变量由模块级单例 `embedding_service = EmbeddingService()` 在进程启动时读取，**改 `.env` 后必须重启**，热改不生效。
 - 换模型要三件事一起做：改 `EMBEDDING_MODEL`、改 `EMBEDDING_DIMENSION`（含表结构/迁移）、重建全部向量。维度不一致时首次 `embed_texts` 直接抛 `RuntimeError`（信息含模型名、实际维度、配置维度），不会降级成 warning 继续跑出错误检索结果。
 
+#### 运行口径相关配置（F16 / F17 / F18）
+
+| 项 | 默认 / 取值 | 说明 |
+|---|---|---|
+| `CHROME_PATH` | 空 = 自动探测 | 报告 PDF 导出用。留空按 PATH 探测 `chromium/chromium-browser/google-chrome/google-chrome-stable/chrome/msedge`，再试平台常见安装位置；显式填写时必须是真实文件，否则导出报错，不会静默换浏览器。容器用 `/usr/bin/chromium` |
+| 报告正文净化 | 强制，无开关 | `_markdown_to_html` 对渲染结果做白名单净化，危险标签连内容丢弃、`on*`/`srcdoc` 等属性删除、`href`/`src` 仅允许 http/https/mailto/# 与相对路径 |
+| BM25 快照 revision / CAS | 自动，无开关 | 快照 JSON 带自增 `revision`；写入前 `FOR UPDATE` 行锁比对内存基线，冲突只 warning + rollback + 返回 `False`，不覆盖；`force=True` 仅用于 DB 全量重建 |
+| 延迟统计口径 | `percentile_cont(0.95) WITHIN GROUP` | 看板 P95 由 PostgreSQL 有序集聚合计算，`p95_latency_ms = int(round(...))`，空窗口为 0；计数/平均/P95 共用一条 SQL 并统一套租户/所有者 scope |
+| 时间口径 | UTC naive | 所有 naive `TIMESTAMP` 列统一按 UTC 存取，写库走 `app.utils.time.utc_now_naive()`；logging / JWT 的 aware 时间不参与此约定 |
+| 看板查询参数 | hot-queries `limit`[1,100] `days`[1,365]；low-confidence `limit`[1,200]；metrics `days`[1,365] | 越界直接 422，不会把超大参数送到 SQL |
+
 ### 3. 启动服务
 
 ```bash
@@ -249,6 +260,8 @@ LLM 上下文成本同步上升。当前保留 500 字符作为精度、上下�
 ## 评测结果
 
 自建评测集 **110 条**（基线直配 / 同义改写 / 跨语言 / 多主题干扰 / 反向否定，5 类各 22 条），知识库 **402 chunks**（合成 + 真实公开语料）。
+
+> ⚠️ **数字时效**：下表采集于 query prefix（`EMBEDDING_QUERY_PREFIX`）、置信度语义（Critic 归一化 / 无 Critic 时默认值）、检索上下文去重与预算、rerank 索引锁等改动**之前**，代表的是当时的配置，不是当前代码的最新结果；上述改动都影响检索与生成路径，重新评测前请勿把它当作当前配置的基线。本轮没有重跑评测集。
 
 ### 检索质量（四组消融）
 
@@ -442,6 +455,7 @@ Critic 摘要展示条数同样来自配置 `CRITIC_MAX_CHUNKS`（默认 20）�
   - 恢复失败只记日志，不阻塞启动；手动接口 `POST /api/admin/ingestion_jobs/recover` 与启动恢复共用 `app/services/job_recovery.py` 同一份实现；
   - 启动恢复派生的后台任务由 `asyncio.create_task` + 强引用集合管理，关闭阶段（`engine.dispose()` 之前）统一取消回收——被取消的任务停在 `running`，下次启动会再次恢复；
   - **单进程语义**：没有分布式锁，多 worker 各自启动都会执行一次恢复，同一任务可能被重复调度（`attempts` 上限保证不会无限重跑）。需要严格单次执行时应关闭开关并单独跑恢复，或引入数据库锁的 leader 选举（不在本轮范围）。
+  - **已知限制（多 worker）**：`status=generating` 的报告清理没有租约/心跳校验——当前单 worker 部署没有问题，但若改多 worker，某个 worker 重启时会把**仍在另一个 worker 正常生成**的报告一起标成 `failed`。上多 worker 前需要补租约（如 `generating_started_at` + 心跳超时）或只让启动者协调执行恢复。
 
 ### 日志、指标与告警
 
@@ -463,8 +477,8 @@ Critic 摘要展示条数同样来自配置 `CRITIC_MAX_CHUNKS`（默认 20）�
 
 ```bash
 cd backend
-../.venv/Scripts/python.exe -m pytest tests/ -q                   # 214 passed
-../.venv/Scripts/python.exe -m pytest tests/ -q -m "not subprocess"  # 210 passed
+../.venv/Scripts/python.exe -m pytest tests/ -q                   # 570 passed
+../.venv/Scripts/python.exe -m pytest tests/ -q -m "not subprocess"  # 566 passed, 4 deselected
 ```
 
 4 个 subprocess 用例启动真实子进程验证 stdio 协议握手、无 RuntimeWarning、客户端实际收到的错误文案。
@@ -508,7 +522,7 @@ agentic-rag-system/
 │   ├── alembic/                 # 版本化迁移
 │   ├── scripts/                 # retrieval / ragas / end-to-end / chunking / benchmark
 │   ├── static/                  # 前端 SPA
-│   ├── tests/                   # 214 pytest 用例
+│   ├── tests/                   # 570 pytest 用例
 │   └── output/                  # 评测结果
 ├── backend/Dockerfile           # 应用镜像
 ├── monitoring/                  # Prometheus / Alertmanager
