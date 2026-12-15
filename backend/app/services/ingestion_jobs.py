@@ -11,8 +11,17 @@ from app.database import AsyncSessionLocal
 from app.models.document import Document
 from app.models.ingestion_job import IngestionJob
 from app.services.ingestion import ingestion_service
+from app.services.parser import DocumentParseError
 
 logger = logging.getLogger(__name__)
+
+
+def _record_job_metric(outcome: str) -> None:
+    try:
+        from app.metrics import INGESTION_JOBS
+        INGESTION_JOBS.labels(outcome).inc()
+    except Exception:
+        pass
 
 
 async def enqueue_ingestion_job(
@@ -58,12 +67,28 @@ async def run_ingestion_job(job_id: int) -> None:
                 job.status = "succeeded"
                 job.error = None
                 await db.commit()
-                try:
-                    from app.metrics import INGESTION_JOBS
-                    INGESTION_JOBS.labels("succeeded").inc()
-                except Exception:
-                    pass
+                _record_job_metric("succeeded")
                 logger.info("ingestion job %s succeeded on attempt %s", job.id, job.attempts)
+                return
+            except DocumentParseError as exc:
+                # F23：解析类错误是确定性的（空内容 / 超页数 / 解压超限 / 编码失败），
+                # 重试只会空转：首次就置 failed，并保留原因。
+                await db.rollback()
+                job = await db.get(IngestionJob, job_id)
+                if job is None:
+                    return
+                job.error = f"{type(exc).__name__}: {exc}"
+                job.status = "failed"
+                doc = await db.get(Document, job.document_id)
+                if doc is not None:
+                    doc.status = "error"
+                await db.commit()
+                _record_job_metric("failed")
+                logger.warning(
+                    "ingestion job %s failed permanently (non-retryable): %s",
+                    job.id,
+                    exc,
+                )
                 return
             except Exception as exc:
                 await db.rollback()
@@ -83,11 +108,7 @@ async def run_ingestion_job(job_id: int) -> None:
                     if doc is not None:
                         doc.status = "error"
                     await db.commit()
-                    try:
-                        from app.metrics import INGESTION_JOBS
-                        INGESTION_JOBS.labels("failed").inc()
-                    except Exception:
-                        pass
+                    _record_job_metric("failed")
                     return
 
                 job.status = "queued"

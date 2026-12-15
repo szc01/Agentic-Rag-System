@@ -635,9 +635,13 @@ class TestIngestionUsesMergedUpdate:
         assert spy.calls[0][2] == [100, 101], "新分片 id 要传进 add 侧"
 
     @pytest.mark.asyncio
-    async def test_empty_chunks_path_still_uses_single_remove(self, monkeypatch):
-        """空分片路径保持单次 remove_chunks（清单要求：不必合并，但只能一次写）。"""
+    async def test_empty_chunks_path_raises_without_touching_index(self, monkeypatch):
+        """F23：空分片不再「ready + remove」，而是 EmptyDocumentError（doc → error）。
+
+        旧版本分片必须原样保留（索引与 DB 都不动），让用户仍能检索到上一版内容。
+        """
         from app.services import ingestion as ingestion_mod
+        from app.services.parser import EmptyDocumentError
 
         doc = SimpleNamespace(
             id=2, filename="b.md", file_path="b.md", status="queued",
@@ -652,6 +656,8 @@ class TestIngestionUsesMergedUpdate:
             lambda *_args, **_kwargs: ([], []),
         )
 
-        await ingestion_mod.ingestion_service.ingest_document(db, 2)
+        with pytest.raises(EmptyDocumentError):
+            await ingestion_mod.ingestion_service.ingest_document(db, 2)
 
-        assert spy.calls == [("remove", [9])]
+        assert doc.status == "error"
+        assert spy.calls == [], "解析失败不能删旧分片（旧版本仍需可用）"

@@ -143,6 +143,15 @@ class Settings(BaseSettings):
     max_ingestion_attempts: int = 3
     ingestion_retry_base_seconds: float = 1.0
 
+    # === 解析边界（F23）===
+    # 上传体积上限拦不住「页数很多 / 解压后极大」的文档，这里在解析开始前拦：
+    #   · PDF：pdfplumber.open 之后、逐页提取之前检查页数；
+    #   · DOCX：zipfile 读条目声明的 file_size 总和，在 python-docx 之前检查
+    #     （DOCX 是 ZIP，重复零字节可做出高压缩比炸弹）。
+    # 超过上限抛 DocumentLimitError（DocumentParseError 子类），job 不重试。
+    max_pdf_pages: int = 500
+    max_docx_uncompressed_mb: int = 200
+
     # === 多轮历史（checkpointer 与显式 history 共用的上限）===
     history_max_messages: int = 8          # 最多保留多少条 user/assistant 消息
     history_max_chars_per_message: int = 2000

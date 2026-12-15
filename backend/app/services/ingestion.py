@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.document import Document
 from app.models.chunk import Chunk
-from app.services.parser import parser
+from app.services.parser import EmptyDocumentError, parser
 from app.services.chunker import chunker
 from app.services.embedding import embedding_service
 from app.services.retriever import retriever
@@ -70,14 +70,12 @@ class IngestionService:
             ]
 
             if not chunks:
-                logger.warning(f"文档 {doc.id} 未解析出任何可分片内容")
-                await db.execute(delete(Chunk).where(Chunk.document_id == doc.id))
-                doc.status = "ready"
-                doc.total_chunks = 0
-                doc.title = doc.title or Path(doc.filename).stem
-                await db.commit()
-                await retriever.remove_chunks(existing_chunk_ids, db)
-                return doc
+                # F23：扫描版 PDF / 纯图片文档解析不出文本时，必须是 error。
+                # 旧实现置 ready + total_chunks=0，上层看到「成功」却检索不到任何内容。
+                raise EmptyDocumentError(
+                    f"文档 {doc.id} 未解析出任何文本内容"
+                    f"（扫描版 PDF 可能需要 OCR）"
+                )
 
             # 2. 向量化（BGE lazy load，首次调用会下载模型）
             doc.status = "embedding"
