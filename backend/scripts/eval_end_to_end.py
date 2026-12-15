@@ -204,7 +204,35 @@ def render_markdown(result: dict) -> str:
     return "\n".join(lines)
 
 
-async def main_async(limit: int, dataset_only: bool, output: Path) -> int:
+def build_json_report(result: dict) -> dict:
+    """端到端评测的 JSON 结构（纯函数，供 eval_gate.py 读取）。
+
+    只保留汇总指标，不写逐条问答内容，避免把用户问题/答案落到额外文件。
+    """
+    return {
+        "suite": "end_to_end",
+        "summary": {
+            "n": int(result["n"]),
+            "reranker_enabled": bool(result["reranker_enabled"]),
+            "rerank_top_k": int(result["rerank_top_k"]),
+            "rerank_timeout": float(result["rerank_timeout"]),
+            "answer_correctness": float(result["answer_correctness"]),
+            "retrieval_hit_rate": float(result["retrieval_hit_rate"]),
+            "citation_precision": float(result["citation_precision"]),
+            "citation_recall": float(result["citation_recall"]),
+            "citation_valid_rate": float(result["citation_valid_rate"]),
+            "latency_p50_ms": float(result["latency_p50_ms"]),
+            "latency_p95_ms": float(result["latency_p95_ms"]),
+            "latency_mean_ms": float(result["latency_mean_ms"]),
+            "avg_prompt_tokens": float(result["avg_prompt_tokens"]),
+            "avg_completion_tokens": float(result["avg_completion_tokens"]),
+            "avg_cost_cny": float(result["avg_cost_cny"]),
+            "total_cost_cny": float(result["total_cost_cny"]),
+        },
+    }
+
+
+async def main_async(limit: int, dataset_only: bool, output: Path, json_output: Path) -> int:
     if not E2E_EVAL_ITEMS:
         raise SystemExit("端到端评测集为空")
     if dataset_only:
@@ -216,8 +244,13 @@ async def main_async(limit: int, dataset_only: bool, output: Path) -> int:
     markdown = render_markdown(result)
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(markdown, encoding="utf-8")
+    json_output.parent.mkdir(parents=True, exist_ok=True)
+    json_output.write_text(
+        json.dumps(build_json_report(result), ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
     print(markdown)
-    print(f"结果已写入 {output}")
+    print(f"结果已写入 {output} / {json_output}")
     return 0
 
 
@@ -226,8 +259,11 @@ def main() -> int:
     parser.add_argument("--limit", type=int, default=len(E2E_EVAL_ITEMS))
     parser.add_argument("--dataset-only", action="store_true")
     parser.add_argument("--output", type=Path, default=OUTPUT_PATH)
+    parser.add_argument("--json-output", type=Path, default=OUTPUT_PATH.with_suffix(".json"))
     args = parser.parse_args()
-    return asyncio.run(main_async(args.limit, args.dataset_only, args.output))
+    return asyncio.run(
+        main_async(args.limit, args.dataset_only, args.output, args.json_output)
+    )
 
 
 if __name__ == "__main__":

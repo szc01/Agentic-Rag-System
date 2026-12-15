@@ -213,15 +213,69 @@ BM25 稀疏检索               向量稠密检索
 解析器以标题、段落、表格和代码块为优先边界；正文默认目标 500 字符、overlap 50，
 表格与代码保持不拆。固定同一个 BM25 评测器对 300/500/800 字符做对比：
 
-| chunk_size | chunks | 平均字符数 | hit@1 | hit@5 | MRR |
-|---|---|---|---|---|---|
-| 300 | 288 | 225.6 | 67.27% | 78.18% | 0.7208 |
-| **500** | **164** | **383.9** | **72.73%** | **78.18%** | **0.7515** |
-| 800 | 98 | 643.2 | 74.55% | 78.18% | 0.7606 |
+| chunk_size | chunks | 平均字符数 | top-5 上下文约 | hit@1 | hit@5 | MRR |
+|---|---|---|---|---|---|---|
+| 300 | 288 | 225.6 | 1,128 字 | 67.27% | 78.18% | 0.7208 |
+| **500** | **164** | **383.9** | **1,920 字** | **72.73%** | **78.18%** | **0.7515** |
+| 800 | 98 | 643.2 | 3,216 字 | 74.55% | 78.18% | 0.7606 |
 
-800 字符的 BM25 hit@1 高 1.82pt，但平均 chunk 从 384 字增至 643 字，Reranker 与
-LLM 上下文成本同步上升。当前保留 500 字符作为精度、上下文体积和 CPU 延迟之间的
-保守值；完整实验见 `backend/output/chunking_result.md`。
+`top-5 上下文约 = 平均字符数 × 5`，只估算正文体积，不含标题、引用标记与实际截断；
+运行期还会受 `AGENTIC_MAX_CONTEXT_CHARS`（默认 12000）约束。500 → 800 时平均
+chunk 字符数增加 **67.5%**（643.2 / 383.9），top-5 上下文同步增加 **67.5%**，
+而 BM25 hit@1 只提升 **1.82pt**（72.73% → 74.55%），MRR 提升 0.0091
+（0.7515 → 0.7606）。
+
+需要明确：**没有在 GPU 上实测 800 字符的端到端延迟**，上表也不含 Reranker 与
+LLM 耗时，不能据此宣称 800 更快或更慢。当前继续选 500 的理由：
+
+1. 精度增益小（hit@1 +1.82pt），上下文体积却增加约 2/3，Reranker 与 LLM 的
+   token 成本同步上升；
+2. 500 在 CPU 精排与 12k 上下文字符预算下更稳，长表格/代码块另有拆块保护；
+3. 300 过细会拆散完整制度条款，hit@1 反而最低。
+
+复验条件：换到 GPU 批处理，或调整 `RERANK_TOP_K` / `AGENTIC_MAX_CONTEXT_CHARS`
+后，重跑 `eval_chunking.py` + `eval_end_to_end.py`，同时看 hit@1、端到端 P95 和
+平均成本；只有「hit@1 增益 ≥ 2pt 且 P95/成本不超预算」才考虑切到 800。完整实验
+见 `backend/output/chunking_result.md`。
+
+### 评测结果 JSON 与质量门禁
+
+- `eval_retrieval.py` 除 Markdown 外写 `backend/output/eval_result.json`
+  （`--json-output` 可改路径），包含 `suite=retrieval`、四组消融与可选 enhance 的
+  `hit_rate` / `mrr` / `ndcg_at_5`、样本数和知识库统计。
+- `eval_end_to_end.py` 写 `backend/output/end_to_end_result.json`
+  （`suite=end_to_end`，summary 含 n / reranker 配置 / 正确率 / 引用指标 /
+  latency / tokens / cost）。
+- `baseline_retrieval.json` / `baseline_end_to_end.json` 的数字来自上一轮
+  Markdown 记录；**代码变更后必须重跑评测刷新**，否则门禁比较的是旧基线。
+- 门禁 fail-closed：文件缺失、JSON 非法、suite 不匹配、指标缺失或 NaN/Inf 都返回 1：
+
+```bash
+cd backend
+python scripts/eval_gate.py \
+  --baseline-retrieval output/baseline_retrieval.json \
+  --current-retrieval output/eval_result.json \
+  --baseline-e2e output/baseline_end_to_end.json \
+  --current-e2e output/end_to_end_result.json
+```
+
+默认检查检索 full 的 `hit_rate@1` / `MRR` / `nDCG@5` 与端到端的
+`answer_correctness` / `citation_valid_rate`，允许绝对下降 0.02（`--max-drop`
+可配）；延迟与成本只打印 `[INFO]`，不参与判定。
+
+### 用户反馈汇总与坏例导出
+
+```bash
+cd backend
+python scripts/eval_feedback.py --days 30 --tenant-id default \
+  --export-bad-cases output/bad_cases.jsonl
+```
+
+输出 `backend/output/feedback_report.md`：helpful / not_helpful 计数与 helpful
+rate、按 `use_agentic` 分组、按置信度分桶（<0.3 / 0.3-0.6 / 0.6-0.8 / >=0.8）、
+最近 not_helpful 列表。`--days` 同时限定时间窗口的上下界；`--export-bad-cases`
+只导出 not_helpful，字段为 `query_log_id/question/confidence/use_agentic/
+created_at`，不含 tenant / owner / 答案内容。
 
 ### 为什么使用混合检索 + RRF + Reranker
 

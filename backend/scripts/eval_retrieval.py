@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import logging
 import math
 import os
@@ -358,6 +359,49 @@ def build_markdown(eval_results: dict[str, dict], stats: dict, enhance_results: 
     return "\n".join(lines) + "\n"
 
 
+def _metrics_payload(metrics: dict) -> dict:
+    """把内存指标转成稳定 JSON 结构（hit_rate 的 k 用字符串键）。"""
+    return {
+        "hit_rate": {str(k): float(v) for k, v in metrics["hit_rate"].items()},
+        "mrr": float(metrics["mrr"]),
+        "ndcg_at_5": float(metrics["ndcg_at_5"]),
+    }
+
+
+def build_report(
+    eval_results: dict[str, dict],
+    stats: dict,
+    enhance_results: dict[str, dict] | None = None,
+) -> dict:
+    """组装 Markdown + JSON 报告（纯函数，不读写文件，便于单测）。
+
+    JSON 结构供 ``scripts/eval_gate.py`` 做质量门禁：
+    ``suite`` 固定为 ``retrieval``，``metrics`` 按消融 key（bm25/vector/hybrid/full）
+    分组，``enhance`` 仅在跑了查询增强时出现。
+    """
+    json_report = {
+        "suite": "retrieval",
+        "n": next(iter(eval_results.values()))["n"] if eval_results else 0,
+        "knowledge_base": {
+            "documents": int(stats.get("documents", 0)),
+            "chunks": int(stats.get("chunks", 0)),
+        },
+        "metrics": {
+            key: _metrics_payload(result["metrics"])
+            for key, result in eval_results.items()
+        },
+    }
+    if enhance_results:
+        json_report["enhance"] = {
+            key: _metrics_payload(result["metrics"])
+            for key, result in enhance_results.items()
+        }
+    return {
+        "markdown": build_markdown(eval_results, stats, enhance_results) if eval_results else "",
+        "json": json_report,
+    }
+
+
 async def main() -> int:
     parser = argparse.ArgumentParser(description="检索评测：四组消融对比")
     parser.add_argument("--build-kb", action="store_true",
@@ -368,6 +412,8 @@ async def main() -> int:
                         help="跑四组消融评测（默认行为）")
     parser.add_argument("--enhance", action="store_true",
                         help="追加跑查询增强消融（baseline / 查询改写 / HyDE，需 LLM）")
+    parser.add_argument("--json-output", type=Path, default=OUTPUT_PATH.with_suffix(".json"),
+                        help="JSON 报告路径（供 eval_gate.py 做质量门禁）")
     args = parser.parse_args()
 
     os.chdir(BACKEND_DIR)  # 让 ./uploads 等相对路径与正常启动一致
@@ -405,12 +451,18 @@ async def main() -> int:
                 log.info(f"  top-1={m['hit_rate'][1]:.2%} MRR={m['mrr']:.4f} "
                          f"nDCG@5={m['ndcg_at_5']:.4f}")
 
-    markdown = build_markdown(eval_results, stats, enhance_results or None)
+    report = build_report(eval_results, stats, enhance_results or None)
 
     OUTPUT_PATH.parent.mkdir(parents=True, exist_ok=True)
-    OUTPUT_PATH.write_text(markdown, encoding="utf-8")
-    print(markdown)
-    log.info(f"结果已写入 {OUTPUT_PATH}")
+    OUTPUT_PATH.write_text(report["markdown"], encoding="utf-8")
+    json_path = Path(args.json_output)
+    json_path.parent.mkdir(parents=True, exist_ok=True)
+    json_path.write_text(
+        json.dumps(report["json"], ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    print(report["markdown"])
+    log.info(f"结果已写入 {OUTPUT_PATH} / {json_path}")
     return 0
 
 
