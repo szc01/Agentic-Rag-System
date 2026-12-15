@@ -398,6 +398,23 @@ Critic 摘要展示条数同样来自配置 `CRITIC_MAX_CHUNKS`（默认 20）�
 - 答案中的 `[n]` 必须落在本次检索片段范围内，否则整段回答替换为无来源拒答；
 - 测试覆盖直接注入、恶意文档标记、PII 脱敏、越权检索和伪造引用。
 
+### 置信度语义
+
+对外只有一个 `confidence_score`，但它的来源有三类，取值规则在这三条 Agentic 路径上完全统一：
+
+| 路径 | 有 `critic_verdict` | 无 `critic_verdict` |
+|---|---|---|
+| Agentic 同步 `synthesize` | `critic_verdict.confidence` | LLM 尾部 JSON 的 `confidence`（缺省 0.7） |
+| Agentic 流式 `synthesize_stream` | `critic_verdict.confidence` | 0.7 |
+| 报告 `synthesize_report` | `critic_verdict.confidence` | 0.7 |
+| 单轮检索（`use_agentic=false`） | — | `max(scores.final)`，是**检索相关度**，不是答案可信度 |
+
+- 三种数不要混：**答案置信度**（对外输出）、**Critic 信息充分性置信度**（Agentic 路径的取值来源）、**检索分数**（单轮路径的近似值）；
+- 所有来源都过 `_normalize_confidence`：非数值 / NaN / ±Inf 回落默认值，其余钳制到 `[0, 1]`；Critic 自己的 `confidence` 在解析时同样规范化（非数值 → 0.3，越界钳制）；
+- 引用校验失败（`citation_valid=false`，含无引用拒答与越界编号）→ 一律 `0.0`；
+- 降级路径保持低分：Critic 降级 0.3、Synthesizer 抽取式降级 0.3、无片段拒答 0.0；
+- `graph._state_to_result` 与流式 `result` 事件对非法值再兜一次底（按 `0.0` 处理），对外响应恒在 `[0, 1]`。
+
 ### 异步入库与失败补偿
 
 - 上传只负责落盘、内容指纹和持久化任务，模型推理在后台执行；

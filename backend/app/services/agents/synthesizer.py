@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import re
 from typing import Optional
 
@@ -48,6 +49,33 @@ async def _aclose_quietly(stream) -> None:
         await aclose()
     except Exception:  # noqa: BLE001
         logger.debug("关闭 LLM 流失败（忽略）", exc_info=True)
+
+
+# ── F13：置信度语义 ────────────────────────────
+# 三种数不要混：
+#   · answer confidence（本文件的 confidence_score）：答案可信度，恒在 [0, 1]；
+#   · Critic confidence：信息**充分性**的置信度，Agentic 路径优先用它；
+#   · retrieval score（scores.final / 单轮 max(final_score)）：检索相关度，
+#     不是答案可信度，只在单轮检索路径作为 confidence_score 的近似值。
+DEFAULT_CONFIDENCE = 0.7      # 无 Critic、LLM 也没给可解析值时
+DEGRADED_CONFIDENCE = 0.3     # LLM 不可用时的抽取式降级
+INVALID_CITATION_CONFIDENCE = 0.0  # 引用校验失败必须归零
+
+
+def _normalize_confidence(value, default: float) -> float:
+    """把任意来源的置信度归一化为 [0, 1] 内的有限浮点数。
+
+    非数值（None / "high" / "" / 对象）、NaN、±Inf → ``default``；
+    其余按 [0.0, 1.0] 钳制。LLM 返回 1.7 / -0.2 / NaN 都不能污染结果，
+    更不能在对外序列化时抛异常。
+    """
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return default
+    if math.isnan(number) or math.isinf(number):
+        return default
+    return max(0.0, min(number, 1.0))
 
 
 # ── Prompt 模板 ────────────────────────────────
@@ -196,12 +224,21 @@ class SynthesizerAgent:
         raw_answer = response.content.strip()
 
         # 解析答案和引用元数据
-        answer, citations, confidence = self._parse_response(raw_answer, chunks)
+        answer, citations, llm_confidence = self._parse_response(raw_answer, chunks)
+        # F13：有 Critic 时以 Critic 的信息充分性置信度为准（忽略 LLM 自报值），
+        # 无 Critic 时用规范化后的 LLM 自报值。两条路径都必须先归一化。
+        if critic_verdict is not None:
+            confidence = _normalize_confidence(
+                critic_verdict.confidence, DEFAULT_CONFIDENCE
+            )
+        else:
+            confidence = _normalize_confidence(llm_confidence, DEFAULT_CONFIDENCE)
         answer = redact_pii(answer).text
         answer, citation_dicts, valid = enforce_citations(answer, citations, chunks)
         citations = self._citation_dicts_to_objects(citation_dicts)
         if not valid:
-            confidence = 0.0
+            # 引用校验失败（含越界编号 / 无引用）→ 答案不可信，置信度一律 0
+            confidence = INVALID_CITATION_CONFIDENCE
 
         logger.info(
             f"Synthesizer: 答案生成完成, "
@@ -265,8 +302,12 @@ class SynthesizerAgent:
         # 从 [n] 内联标记提取引用（与 _build_context 的编号一致）
         citations = self._extract_inline_citations(raw_report, chunks)
 
-        # 置信度：优先取 Critic 信息充分性判定，否则默认 0.7
-        confidence = critic_verdict.confidence if critic_verdict else 0.7
+        # 置信度：优先取 Critic 的信息充分性判定（F13 与同步/流式同一口径），
+        # 否则默认 0.7；无论来源都要归一化到 [0, 1]。
+        confidence = _normalize_confidence(
+            critic_verdict.confidence if critic_verdict is not None else DEFAULT_CONFIDENCE,
+            DEFAULT_CONFIDENCE,
+        )
 
         # 若 LLM 遗漏参考文献章节则程序化补齐
         report = self._ensure_reference_section(raw_report, citations)
@@ -278,7 +319,7 @@ class SynthesizerAgent:
         )
         citations = self._citation_dicts_to_objects(citation_dicts)
         if not valid:
-            confidence = 0.0
+            confidence = INVALID_CITATION_CONFIDENCE
 
         logger.info(
             f"Synthesizer(report): 报告生成完成, "
@@ -377,7 +418,11 @@ class SynthesizerAgent:
         raw_answer = buffer.strip()
         raw_answer = redact_pii(raw_answer).text
         citations = self._extract_inline_citations(raw_answer, chunks)
-        confidence = critic_verdict.confidence if critic_verdict else 0.7
+        # F13：与 synthesize / synthesize_report 完全同一口径
+        confidence = _normalize_confidence(
+            critic_verdict.confidence if critic_verdict is not None else DEFAULT_CONFIDENCE,
+            DEFAULT_CONFIDENCE,
+        )
         validated_answer, citation_dicts, valid = enforce_citations(
             raw_answer,
             citations,
@@ -385,7 +430,7 @@ class SynthesizerAgent:
         )
         citations = self._citation_dicts_to_objects(citation_dicts)
         if not valid:
-            confidence = 0.0
+            confidence = INVALID_CITATION_CONFIDENCE
 
         logger.info(
             f"Synthesizer(stream): 完成, conf={confidence:.2f}, "
@@ -451,7 +496,7 @@ class SynthesizerAgent:
             return {
                 "answer": NO_CITATION_ANSWER,
                 "citations": [],
-                "confidence_score": 0.0,
+                "confidence_score": INVALID_CITATION_CONFIDENCE,
                 "citation_valid": False,
             }
 
@@ -463,13 +508,13 @@ class SynthesizerAgent:
             return {
                 "answer": NO_CITATION_ANSWER,
                 "citations": [],
-                "confidence_score": 0.0,
+                "confidence_score": INVALID_CITATION_CONFIDENCE,
                 "citation_valid": False,
             }
         return {
             "answer": answer,
             "citations": self._citation_dicts_to_objects(citation_dicts),
-            "confidence_score": 0.3,
+            "confidence_score": DEGRADED_CONFIDENCE,
             "citation_valid": True,
         }
 
@@ -479,7 +524,7 @@ class SynthesizerAgent:
             return {
                 "answer": NO_CITATION_ANSWER,
                 "citations": [],
-                "confidence_score": 0.0,
+                "confidence_score": INVALID_CITATION_CONFIDENCE,
                 "citation_valid": False,
             }
 
@@ -491,13 +536,13 @@ class SynthesizerAgent:
             return {
                 "answer": NO_CITATION_ANSWER,
                 "citations": [],
-                "confidence_score": 0.0,
+                "confidence_score": INVALID_CITATION_CONFIDENCE,
                 "citation_valid": False,
             }
         return {
             "answer": report,
             "citations": self._citation_dicts_to_objects(citation_dicts),
-            "confidence_score": 0.3,
+            "confidence_score": DEGRADED_CONFIDENCE,
             "citation_valid": True,
         }
 
@@ -566,7 +611,7 @@ class SynthesizerAgent:
         Returns:
             (answer_text, citations_list, confidence_score)
         """
-        confidence = 0.7  # 默认值
+        confidence = DEFAULT_CONFIDENCE  # 默认值
         citations: list[Citation] = []
 
         # 尝试提取尾部 JSON 块
@@ -578,7 +623,10 @@ class SynthesizerAgent:
         if json_match:
             try:
                 meta = json.loads(json_match.group(1))
-                confidence = meta.get("confidence", confidence)
+                # F13：LLM 自报的 confidence 不可信（可能是字符串/越界/NaN）
+                confidence = _normalize_confidence(
+                    meta.get("confidence", DEFAULT_CONFIDENCE), DEFAULT_CONFIDENCE
+                )
                 
                 for cit in meta.get("citations", []):
                     citations.append(Citation(

@@ -12,7 +12,7 @@ from app.services.agents.types import GraphState, SubQuery
 from app.services.agents.planner import planner_agent
 from app.services.agents.retrieval import retrieval_agent
 from app.services.agents.critic import critic_agent
-from app.services.agents.synthesizer import synthesizer_agent
+from app.services.agents.synthesizer import synthesizer_agent, _normalize_confidence
 from app.thread_ids import scoped_thread_id
 from app.utils.history import trim_history
 
@@ -395,7 +395,12 @@ async def _invoke_graph(
 
 
 def _state_to_result(final_state: dict, latency_ms: int) -> dict:
-    """把图最终 state 转成对外统一的查询结果字典。"""
+    """把图最终 state 转成对外统一的查询结果字典。
+
+    F13：``confidence_score`` 在这里再兜一次底——下游 Agent 理论上已经归一化过，
+    但直接拼 state 调用、或第三方 Agent 塞进字符串/NaN 时，不能让对外响应抛
+    TypeError 或者输出 >1 的值。非法值统一按 0.0（不是 1.0）处理。
+    """
     return {
         "answer": final_state.get("answer", ""),
         "citations": [
@@ -407,7 +412,9 @@ def _state_to_result(final_state: dict, latency_ms: int) -> dict:
             }
             for c in final_state.get("citations", [])
         ],
-        "confidence_score": max(0.0, min(1.0, final_state.get("confidence_score", 0.0))),
+        "confidence_score": _normalize_confidence(
+            final_state.get("confidence_score"), 0.0
+        ),
         "citation_valid": bool(final_state.get("citation_valid", False)),
         "latency_ms": latency_ms,
         "trace": {
@@ -668,7 +675,9 @@ async def run_agentic_query_stream(
             }
             for c in synth_result["citations"]
         ],
-        "confidence_score": max(0.0, min(1.0, synth_result["confidence_score"])),
+        "confidence_score": _normalize_confidence(
+            synth_result.get("confidence_score"), 0.0
+        ),
         "citation_valid": bool(synth_result.get("citation_valid", False)),
         "latency_ms": latency_ms,
         "trace": {

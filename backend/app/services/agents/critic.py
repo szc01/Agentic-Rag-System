@@ -10,6 +10,7 @@ from langchain_core.messages import SystemMessage, HumanMessage
 
 from app.config import settings
 from app.services.agents.types import GraphState, CriticVerdict
+from app.services.agents.synthesizer import _normalize_confidence
 from app.services.llm import build_chat_model, guarded_ainvoke, record_llm_fallback
 from app.usage import record_llm_usage
 from app.security_guard import wrap_untrusted_document
@@ -165,14 +166,22 @@ class CriticAgent:
         return "\n\n".join(summaries)
 
     def _parse_verdict(self, raw_text: str) -> CriticVerdict:
-        """解析 LLM 输出的 CriticVerdict JSON"""
+        """解析 LLM 输出的 CriticVerdict JSON
+
+        F13：``confidence`` 先规范化再进 dataclass——LLM 给 "bad" / NaN / 2.0 / -1
+        都不能污染下游（它会被当成答案置信度输出）。非数值回落 0.3，越界钳制到 [0, 1]。
+        其它字段保持原样：多出未知键仍然像以前一样按解析失败处理（TypeError）。
+        """
         try:
             if raw_text.startswith("```"):
                 lines = raw_text.split("\n")
                 raw_text = "\n".join(lines[1:-1] if lines[-1].strip() == "```" else lines[1:])
-            
+
             data = json.loads(raw_text)
-            return CriticVerdict(**data)
+            if not isinstance(data, dict):
+                raise TypeError(f"Critic 输出不是 JSON 对象: {type(data).__name__}")
+            confidence = _normalize_confidence(data.pop("confidence", 0.3), 0.3)
+            return CriticVerdict(confidence=confidence, **data)
         except (json.JSONDecodeError, TypeError) as e:
             logger.warning(f"Critic JSON 解析失败: {e}，默认为不充分")
             return CriticVerdict(
