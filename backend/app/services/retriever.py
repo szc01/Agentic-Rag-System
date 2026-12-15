@@ -471,6 +471,7 @@ class HybridRetriever:
         enhance: str = "auto",
         access_scope=None,
         rerank_override: bool | None = None,
+        apply_diversity: bool | None = None,
     ) -> list[RetrievalResult]:
         """
         执行检索，返回排序后的结果列表。
@@ -491,6 +492,10 @@ class HybridRetriever:
             rerank_override: 本次调用的精排开关，``None`` = 沿用实例配置。查询改写内部
                   用它让子查询召回跳过精排，而不是去改写 ``self.reranker_enabled``
                   （实例是进程级单例，改字段会被并发请求看见）。
+            apply_diversity: 是否执行第 6 步「去重/配额/MMR」。
+                  ``None``（默认）= 执行；``False`` = 跳过并保留当前排序。
+                  查询改写的子查询必须传 ``False``：RRF 按子查询排名计分，子查询内部
+                  先做 MMR 会污染排名；最终合并后由外层统一执行一次。
 
         Returns:
             排序后的 RetrievalResult 列表（已回填 content/document_title/metadata）
@@ -532,7 +537,9 @@ class HybridRetriever:
 
         # 候选集大小：精排或多样性选择都需要比 k 更大的池子（reranker 关也要取够）
         mmr_enabled, mmr_lambda, max_per_doc = self._diversity_config()
-        diversity_active = mmr_enabled or max_per_doc > 0
+        diversity_active = (
+            apply_diversity is not False and (mmr_enabled or max_per_doc > 0)
+        )
         candidate_k = (
             max(k, self.rerank_candidates)
             if (use_reranker or diversity_active)
@@ -577,14 +584,15 @@ class HybridRetriever:
         if use_reranker and len(results) > k:
             results = await self._safe_rerank(query, results, candidate_k)
 
-        # 6. 去重 / 单文档配额 / MMR
-        results = select_diverse_results(
-            results,
-            k,
-            mmr_enabled=mmr_enabled,
-            mmr_lambda=mmr_lambda,
-            max_per_document=max_per_doc,
-        )
+        # 6. 去重 / 单文档配额 / MMR（子查询可显式关闭，避免污染 RRF 排名）
+        if apply_diversity is not False:
+            results = select_diverse_results(
+                results,
+                k,
+                mmr_enabled=mmr_enabled,
+                mmr_lambda=mmr_lambda,
+                max_per_document=max_per_doc,
+            )
 
         try:
             from app.metrics import RETRIEVAL_REQUESTS
@@ -646,8 +654,10 @@ class HybridRetriever:
         失败/返回空则回退传入的 ``query_embedding``，rewrite 仍照常生效。
 
         子查询召回要「跳过精排」时通过 ``rerank_override=False`` 传给 ``hybrid_search``；
-        这里不改写 ``self.reranker_enabled``——它是进程级单例字段，来回赋值会让并发
-        请求读到「被别人临时关掉精排」的状态，且 ``finally`` 恢复值也可能被覆盖。
+        同时传 ``apply_diversity=False`` 保留子查询原始排名供 RRF 计分，多样性只在合并
+        （及可选精排）之后统一做一次。这里不改写 ``self.reranker_enabled``——它是进程级
+        单例字段，来回赋值会让并发请求读到「被别人临时关掉精排」的状态，且 ``finally``
+        恢复值也可能被覆盖。
         """
         from app.services.query_enhance import query_enhancer
         from app.services.embedding import embedding_service
@@ -679,6 +689,8 @@ class HybridRetriever:
                 enhance="none",
                 access_scope=access_scope,
                 rerank_override=False,  # 子查询召回不做精排
+                # 子查询保留原始排名供 RRF 合并；多样性只在合并后做一次
+                apply_diversity=False,
             )
         )
         for q in variants:
@@ -693,6 +705,7 @@ class HybridRetriever:
                     enhance="none",
                     access_scope=access_scope,
                     rerank_override=False,  # 子查询召回不做精排
+                    apply_diversity=False,
                 )
             )
 

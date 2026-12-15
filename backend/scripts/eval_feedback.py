@@ -54,7 +54,9 @@ def _confidence(row: Any) -> float:
         return 0.0
     if number != number or number in (float("inf"), float("-inf")):
         return 0.0
-    return number
+    # 置信度理论上在 [0, 1]；历史/异常数据可能越界，钳制后再分桶，
+    # 否则负数会掉进 CONFIDENCE_BUCKETS[-1]（>=0.8）的兜底分支。
+    return min(1.0, max(0.0, number))
 
 
 def _bucket_label(confidence: float) -> str:

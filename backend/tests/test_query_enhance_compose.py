@@ -31,6 +31,7 @@ async def _search_calls(monkeypatch, retriever):
         enhance="auto",
         access_scope=None,
         rerank_override=None,
+        apply_diversity=None,
     ):
         calls.append(
             {
@@ -39,6 +40,7 @@ async def _search_calls(monkeypatch, retriever):
                 "top_k": top_k,
                 "enhance": enhance,
                 "rerank_override": rerank_override,
+                "apply_diversity": apply_diversity,
             }
         )
         return []

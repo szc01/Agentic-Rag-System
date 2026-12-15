@@ -68,6 +68,17 @@ class TestAggregate:
         counts = {item["bucket"]: item["total"] for item in summary["by_confidence"]}
         assert counts == {"<0.3": 1, "0.3-0.6": 2, "0.6-0.8": 2, ">=0.8": 1}
 
+    def test_confidence_out_of_range_is_clamped(self):
+        summary = aggregate_feedback([
+            _row(1, "helpful", confidence=-0.2),
+            _row(2, "helpful", confidence=1.5),
+            _row(3, "helpful", confidence=float("nan")),
+            _row(4, "helpful", confidence="not-a-number"),
+        ])
+        counts = {item["bucket"]: item["total"] for item in summary["by_confidence"]}
+        # 负数钳到 0；超上限钳到 1；NaN / 非数值仍回退 0
+        assert counts == {"<0.3": 3, "0.3-0.6": 0, "0.6-0.8": 0, ">=0.8": 1}
+
     def test_agentic_grouping(self):
         summary = aggregate_feedback([
             _row(1, "helpful", agentic=True),

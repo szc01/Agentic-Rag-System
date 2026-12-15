@@ -232,6 +232,96 @@ class TestHybridSearchDiversity:
         assert calls["vector_top_k"] == 6, "两个开关都关时不应扩大候选池"
         assert [x.chunk_id for x in out] == [1, 2, 3]
 
+    @pytest.mark.asyncio
+    async def test_apply_diversity_false_keeps_raw_order(self, monkeypatch):
+        """R8-1：显式关闭时不得去重/配额/MMR 重排。"""
+        monkeypatch.setattr(settings, "mmr_enabled", True)
+        monkeypatch.setattr(settings, "max_chunks_per_document", 2)
+        r = HybridRetriever(reranker_enabled=False)
+        calls = self._install(monkeypatch, r, count=8)
+
+        out = await r.hybrid_search(
+            "q",
+            [1.0, 0.0],
+            None,
+            top_k=5,
+            mode="vector",
+            access_scope=AccessScope(),
+            apply_diversity=False,
+        )
+
+        assert calls["vector_top_k"] == 10
+        assert [x.chunk_id for x in out] == [1, 2, 3, 4, 5], "关闭多样性必须保留原始排名"
+
+
+class TestRewritePathDiversity:
+    @pytest.mark.asyncio
+    async def test_subqueries_keep_raw_order_and_select_runs_once(self, monkeypatch):
+        """R8-1：子查询各自不做多样性，RRF 拿到原始顺序，合并后只选一次。"""
+        monkeypatch.setattr(settings, "mmr_enabled", True)
+        monkeypatch.setattr(settings, "max_chunks_per_document", 2)
+        r = HybridRetriever(reranker_enabled=False)
+        TestHybridSearchDiversity._install(monkeypatch, r, count=8)
+
+        from app.services import embedding as embedding_module
+        from app.services.query_enhance import query_enhancer
+
+        async def fake_rewrite(_query):
+            return ["变体A"]
+
+        class _FakeEmbedding:
+            def embed_query(self, _text):
+                return [1.0, 0.0]
+
+        monkeypatch.setattr(query_enhancer, "rewrite", fake_rewrite)
+        monkeypatch.setattr(embedding_module, "embedding_service", _FakeEmbedding())
+
+        import app.services.retriever as retriever_module
+
+        select_calls: list[tuple[int, list[int]]] = []
+        real_select = retriever_module.select_diverse_results
+
+        def spy_select(candidates, k, **kwargs):
+            select_calls.append((k, [x.chunk_id for x in candidates]))
+            return real_select(candidates, k, **kwargs)
+
+        monkeypatch.setattr(retriever_module, "select_diverse_results", spy_select)
+
+        merge_inputs: list[list[list[int]]] = []
+        real_merge = r._rrf_merge_results
+
+        def spy_merge(result_lists, top_k):
+            merge_inputs.append([[x.chunk_id for x in rows] for rows in result_lists])
+            return real_merge(result_lists, top_k)
+
+        monkeypatch.setattr(r, "_rrf_merge_results", spy_merge)
+
+        diversity_flags: list = []
+        original_hybrid = HybridRetriever.hybrid_search
+
+        async def spy_hybrid(self, *args, **kwargs):
+            diversity_flags.append(kwargs.get("apply_diversity", "missing"))
+            return await original_hybrid(self, *args, **kwargs)
+
+        monkeypatch.setattr(HybridRetriever, "hybrid_search", spy_hybrid)
+
+        out = await r._search_with_rewrite(
+            "原问题",
+            [1.0, 0.0],
+            None,
+            3,
+            "vector",
+            access_scope=AccessScope(),
+        )
+
+        assert diversity_flags == [False, False], "原始 query 与变体都必须关闭子查询多样性"
+        assert merge_inputs == [[[1, 2, 3, 4, 5, 6, 7, 8], [1, 2, 3, 4, 5, 6, 7, 8]]], (
+            "RRF 必须收到子查询原始排名，不能被 MMR/配额重排"
+        )
+        assert len(select_calls) == 1, "rewrite 路径只能有一次最终多样性选择"
+        assert select_calls[0][0] == 3
+        assert [x.chunk_id for x in out] == [1, 2, 5]
+
 
 class TestRetrievalResultEmbedding:
     def test_embedding_is_hidden_from_repr_and_equality(self):

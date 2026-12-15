@@ -12,7 +12,7 @@
 | 端到端 QA | 66 条：正确率 **100%**、引用校验通过率 **100%**、P50 **5.35s**、平均成本 **¥0.0166/次**（本次关闭 Reranker） |
 | 性能治理 | Reranker 超时降级使 P99 从 3.13s → **1.63s**；BM25 快照冷启动提速 **~70×**（838ms→25ms） |
 | 安全隔离 | 租户/所有者过滤覆盖文档、BM25、向量检索、反馈、报告与看板；PII 脱敏与注入检测 |
-| 测试覆盖 | **748** 个 pytest 用例（含权限隔离、PII、注入、引用伪造、任务重试、MCP 端到端） |
+| 测试覆盖 | **751** 个 pytest 用例（含权限隔离、PII、注入、引用伪造、任务重试、MCP 端到端） |
 | 评测体系 | **110** 条检索题 + **66** 条端到端 QA + 切分策略对比 + RAGAS + 性能基准 |
 
 ## 技术栈
@@ -31,7 +31,7 @@
 
 - **工具集成安全隔离**：MCP 端点加 ASGI 鉴权中间件（复用业务侧令牌校验），会话 ID 加调用方归属前缀实现物理隔离；核心能力以标准 MCP 工具暴露（Streamable HTTP + stdio 双通道），外部 Agent 可发现并调用。
 
-- **可量化评测体系**：自建 110 条检索题 + 66 条端到端 QA，执行四组消融、切分策略对比、RAGAS、答案正确率、引用准确率、延迟和成本评测；748 个 pytest 用例覆盖检索降级、流式事件、权限隔离、PII、注入与 MCP 工具。
+- **可量化评测体系**：自建 110 条检索题 + 66 条端到端 QA，执行四组消融、切分策略对比、RAGAS、答案正确率、引用准确率、延迟和成本评测；751 个 pytest 用例覆盖检索降级、流式事件、权限隔离、PII、注入与 MCP 工具。
 
 - **租户/所有者数据隔离**：`tenant_id + owner_id` 下推到文档 CRUD、BM25 候选、pgvector WHERE、引用回填、反馈、报告和看板；用户 B 无法搜索、删除或反馈用户 A 的文档。
 
@@ -186,7 +186,7 @@ pip install -r requirements.txt -r requirements-dev.txt   # ruff / mypy / pre-co
 ruff check backend/app backend/tests backend/scripts      # 当前 0 error
 python -m mypy                                            # 只检查 pyproject.toml 固定范围
 pre-commit install && pre-commit run --all-files
-cd backend && python -m pytest tests/ -q                  # 748 passed
+cd backend && python -m pytest tests/ -q                  # 751 passed
 ```
 
 - **Ruff**：`target-version = "py310"`（本地 3.10，Docker/CI 3.11），启用
@@ -239,8 +239,11 @@ BM25 稀疏检索               向量稠密检索
 
 ### 为什么选择 500 字符切分
 
-解析器以标题、段落、表格和代码块为优先边界；正文默认目标 500 字符、overlap 50，
-表格与代码保持不拆。固定同一个 BM25 评测器对 300/500/800 字符做对比：
+解析器以标题、段落、表格和代码块为优先边界；正文默认目标 500 字符、overlap 50。
+表格按行拆成不超过 `chunk_size` 的块（表头随数据块重复，表头 + 单行本身超限时走硬切），
+代码块按行拆分、单行超长时硬切，保证单块不超过 `chunk_size`，并受 embedding 最大序列
+对应的 1024 字符硬上限约束。
+固定同一个 BM25 评测器对 300/500/800 字符做对比：
 
 | chunk_size | chunks | 平均字符数 | top-5 上下文约 | hit@1 | hit@5 | MRR |
 |---|---|---|---|---|---|---|
@@ -560,8 +563,8 @@ Critic 摘要展示条数同样来自配置 `CRITIC_MAX_CHUNKS`（默认 20）�
 
 ```bash
 cd backend
-../.venv/Scripts/python.exe -m pytest tests/ -q                   # 748 passed
-../.venv/Scripts/python.exe -m pytest tests/ -q -m "not subprocess"  # 744 passed, 4 deselected
+../.venv/Scripts/python.exe -m pytest tests/ -q                   # 751 passed
+../.venv/Scripts/python.exe -m pytest tests/ -q -m "not subprocess"  # 747 passed, 4 deselected
 ```
 
 4 个 subprocess 用例启动真实子进程验证 stdio 协议握手、无 RuntimeWarning、客户端实际收到的错误文案。
@@ -605,7 +608,7 @@ agentic-rag-system/
 │   ├── alembic/                 # 版本化迁移
 │   ├── scripts/                 # retrieval / ragas / end-to-end / chunking / benchmark
 │   ├── static/                  # 前端 SPA
-│   ├── tests/                   # 748 pytest 用例
+│   ├── tests/                   # 751 pytest 用例
 │   └── output/                  # 评测结果
 ├── backend/Dockerfile           # 应用镜像
 ├── monitoring/                  # Prometheus / Alertmanager
