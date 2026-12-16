@@ -6,8 +6,8 @@
 
 | 指标 | 分数 | 说明 |
 |---|---|---|
-| faithfulness | 0.6924 | 回答是否忠于检索上下文（无编造） |
-| answer_relevancy | 0.6156 | 回答与问题的相关程度 |
-| context_precision | 0.7853 | 相关上下文在检索结果中的排序精度 |
-| context_recall | 0.8409 | 检索结果覆盖参考答案信息的比例 |
+| faithfulness | 0.8259 | 回答是否忠于检索上下文（无编造） |
+| answer_relevancy | 0.5259 | 回答与问题的相关程度 |
+| context_precision | 0.6674 | 相关上下文在检索结果中的排序精度 |
+| context_recall | 0.7727 | 检索结果覆盖参考答案信息的比例 |
 

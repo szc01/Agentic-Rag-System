@@ -1,0 +1,21 @@
+{
+  "suite": "end_to_end",
+  "summary": {
+    "n": 66,
+    "reranker_enabled": true,
+    "rerank_top_k": 30,
+    "rerank_timeout": 1.5,
+    "answer_correctness": 0.9090909090909091,
+    "retrieval_hit_rate": 0.9696969696969697,
+    "citation_precision": 0.18783068783068785,
+    "citation_recall": 0.8939393939393939,
+    "citation_valid_rate": 0.9090909090909091,
+    "latency_p50_ms": 4844.0,
+    "latency_p95_ms": 19876.75,
+    "latency_mean_ms": 7900.621212121212,
+    "avg_prompt_tokens": 3187.3939393939395,
+    "avg_completion_tokens": 689.4242424242424,
+    "avg_cost_cny": 0.011890181818181819,
+    "total_cost_cny": 0.784752
+  }
+}

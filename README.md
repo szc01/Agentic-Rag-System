@@ -6,13 +6,13 @@
 
 | 维度 | 指标 |
 |---|---|
-| 检索准确率 | 完整管线 top-1 **74.55%**、MRR **0.7889**、nDCG@5 **0.8026**（四组消融验证） |
-| 查询增强效果 | LLM 改写使复杂查询 top-1 从 62.12% → 71.21%（**+9.09pt**） |
-| 生成质量 | RAGAS 上下文召回 **0.84**、精确度 **0.79**（44 样本） |
-| 端到端 QA | 66 条：正确率 **100%**、引用校验通过率 **100%**、P50 **5.35s**、平均成本 **¥0.0166/次**（本次关闭 Reranker） |
-| 性能治理 | Reranker 超时降级使 P99 从 3.13s → **1.63s**；BM25 快照冷启动提速 **~70×**（838ms→25ms） |
+| 检索准确率 | 完整管线 top-1 **76.36%**、top-3 **85.45%**、top-5 **86.36%**、MRR **0.8033**、nDCG@5 **0.8186**（110 条，616 chunks / 15 文档重建语料，2026-12-16 全量重跑） |
+| 查询增强对照 | 本轮整体与复杂子集均未超过 baseline：+查询改写 top-1 69.09%、+HyDE 70.91%，baseline 77.27%（CPU Reranker 超时环境下结果有抖动） |
+| 生成质量 | RAGAS 44 样本：faithfulness **0.8259**、answer_relevancy **0.5259**、context_precision **0.6674**、context_recall **0.7727** |
+| 端到端 QA | 66 条（Reranker ON，1.5s 超时）：正确率 **90.91%**、引用校验通过率 **90.91%**、P50 **4.84s**、平均成本 **¥0.0119/次**；当前质量门禁 FAIL（6 条 `low_rerank` 拒答，详见评测结果） |
+| 性能治理 | Reranker OFF P50 **82.90ms**；Reranker ON P50 **1623.69ms**（1.5s 超时护栏下频繁降级）；BM25 全量重建 206ms、增量新增 15ms |
 | 安全隔离 | 租户/所有者过滤覆盖文档、BM25、向量检索、反馈、报告与看板；PII 脱敏与注入检测 |
-| 测试覆盖 | **936** 个 pytest 用例（含权限隔离、PII、注入、引用伪造、任务重试、元数据过滤、MCP 端到端、限流与成本预算、集成栈静态护栏）+ **11** 个 Node 前端行为用例；另有 7 个真实 PG+pgvector 集成用例默认跳过（显式开启后运行） |
+| 测试覆盖 | **937** 个 pytest 用例（含权限隔离、PII、注入、引用伪造、任务重试、元数据过滤、MCP 端到端、限流与成本预算、集成栈静态护栏）+ **11** 个 Node 前端行为用例；另有 7 个真实 PG+pgvector 集成用例默认跳过（显式开启后运行） |
 | 评测体系 | **110** 条检索题 + **66** 条端到端 QA + 切分策略对比 + RAGAS + 性能基准 |
 
 ## 技术栈
@@ -23,7 +23,7 @@
 
 - **可扩展编排架构**：LangGraph StateGraph 编排四智能体（规划→检索→审查→综合），条件边实现审查不充分时自动追加子查询并回检的迭代循环；迭代计数器上限做防死循环兜底；支持同步 / SSE 流式 / 调研报告三种生成模式。
 
-- **混合检索与排序融合**：BM25（自研 jieba 倒排索引 + Okapi 打分）与 pgvector（HNSW + 余弦距离）双路召回，RRF 融合排名后用 CrossEncoder 精排；四组消融实验验证完整管线 top-1 达 74.55%，较单路最优提升 1.82pt。
+- **混合检索与排序融合**：BM25（自研 jieba 倒排索引 + Okapi 打分）与 pgvector（HNSW + 余弦距离）双路召回，RRF 融合排名后用 CrossEncoder 精排；四组消融实验验证完整管线 top-1 达 76.36%，较单路最优（向量-only 65.45%）提升 10.91pt（CPU 精排超时环境下结果存在抖动）。
 
 - **分层容错与降级治理**：精排三层防护——候选截断、超时硬护栏（wait_for）、降级回退（超时后按粗排分数返回 top-k）；BM25 索引 PG JSONB 快照持久化，三层一致性校验（版本号 / chunk_count / 反序列化）脱钩时自动 fallback 全量重建。
 
@@ -31,7 +31,7 @@
 
 - **工具集成安全隔离**：MCP 端点加 ASGI 鉴权中间件（复用业务侧令牌校验），会话 ID 加调用方归属前缀实现物理隔离；核心能力以标准 MCP 工具暴露（Streamable HTTP + stdio 双通道），外部 Agent 可发现并调用。
 
-- **可量化评测体系**：自建 110 条检索题 + 66 条端到端 QA，执行四组消融、切分策略对比、RAGAS、答案正确率、引用准确率、延迟和成本评测；936 个默认 pytest 用例覆盖检索降级、流式事件、权限隔离、PII、注入、限流配额、成本预算、MCP 工具与集成测试栈护栏（另有 7 个真实 PG+pgvector 集成用例默认跳过），并有 11 个 Node 内置 `node:test` 用例加载真实前端脚本验证登出清理、SSE 中断重试与停止生成。
+- **可量化评测体系**：自建 110 条检索题 + 66 条端到端 QA，执行四组消融、切分策略对比、RAGAS、答案正确率、引用准确率、延迟和成本评测；937 个默认 pytest 用例覆盖检索降级、流式事件、权限隔离、PII、注入、限流配额、成本预算、MCP 工具与集成测试栈护栏（另有 7 个真实 PG+pgvector 集成用例默认跳过），并有 11 个 Node 内置 `node:test` 用例加载真实前端脚本验证登出清理、SSE 中断重试与停止生成。
 
 - **租户/所有者数据隔离**：`tenant_id + owner_id` 下推到文档 CRUD、BM25 候选、pgvector WHERE、引用回填、反馈、报告和看板；用户 B 无法搜索、删除或反馈用户 A 的文档。
 
@@ -232,7 +232,7 @@ pip install --require-hashes -r requirements-ci.txt       # 运行期 + ruff / m
 ruff check backend/app backend/tests backend/scripts      # 当前 0 error
 python -m mypy                                            # 只检查 pyproject.toml 固定范围
 pre-commit install && pre-commit run --all-files
-cd backend && python -m pytest tests/ -q                  # 936 passed, 7 skipped
+cd backend && python -m pytest tests/ -q                  # 937 passed, 7 skipped
 node --test backend/tests/frontend_app.test.mjs          # 11 passed（Node 22+ 内置 test runner，无 npm 依赖）
 ```
 
@@ -257,8 +257,7 @@ node --test backend/tests/frontend_app.test.mjs          # 11 passed（Node 22+ 
   `actions/setup-node@v4` 固定 Node 22，并执行
   `node --test backend/tests/frontend_app.test.mjs`（11 个前端行为用例，不引入 npm 依赖）。
   仓库不提供 `.env`，默认 pytest 不需要外部 PostgreSQL 或 Redis；7 个真实 PG+pgvector 集成用例默认跳过。
-- 本轮只做了本地 `yaml.safe_load` 校验与同命令实跑，**未在 GitHub 上实际触发
-  流水线**。
+- CI 已在 GitHub Actions 上实际运行并通过（push 与 pull_request 均触发；`ubuntu-24.04` + Python 3.11.9 + Node 22）；`.github/workflows/ci.yml` 的 runner 版本固定见 R11。
 
 ### 依赖锁定与镜像（F30 / R9-1）
 
@@ -288,11 +287,11 @@ node --test backend/tests/frontend_app.test.mjs          # 11 passed（Node 22+ 
   `.mypy_cache`、`.ruff_cache`、日志等，避免把密钥与运行数据打进构建上下文。
 - Compose 的 `uploads`、`hf_cache` 是命名卷，首次创建会继承镜像目录属主；若改成
   bind mount，需要在宿主机 `chown -R 10001:10001` 对应目录。
-- 静态回归：`backend/tests/test_packaging.py`（27 条）检查运行期/统一锁的精度、全量 hash、
+- 静态回归：`backend/tests/test_packaging.py`（28 条，含 R12 runtime TMPDIR 顺序回归）检查运行期/统一锁的精度、全量 hash、
   无 CUDA 包、dev/eval 元数据约束与运行期锁兼容（datasets / ragas / langchain-community）、
   统一锁与运行期锁逐包版本及 sha256 hash 一致、校验脚本行为、被移除依赖、
-  Dockerfile 多阶段/非 root/无编译器、`.dockerignore` 与 CI 同源锁。镜像构建命令：
-  `docker compose build app`（需本机 Docker daemon；R9-2 本轮仍未实际构建镜像）。
+  Dockerfile 多阶段/非 root/无编译器/运行时先建 TMPDIR、`.dockerignore` 与 CI 同源锁。
+  镜像构建与主栈冒烟已在本地用镜像源副本验证（非 root、CPU torch、chromium、`/api/ready` 通过；本机访问官方 PyPI/PyTorch 源不稳定，CI 不构建镜像）。
 
 ---
 
@@ -334,20 +333,20 @@ BM25 稀疏检索               向量稠密检索
 
 | chunk_size | chunks | 平均字符数 | top-5 上下文约 | hit@1 | hit@5 | MRR |
 |---|---|---|---|---|---|---|
-| 300 | 288 | 225.6 | 1,128 字 | 67.27% | 78.18% | 0.7208 |
-| **500** | **164** | **383.9** | **1,920 字** | **72.73%** | **78.18%** | **0.7515** |
-| 800 | 98 | 643.2 | 3,216 字 | 74.55% | 78.18% | 0.7606 |
+| 300 | 320 | 230.9 | 1,155 字 | 70.00% | 78.18% | 0.7336 |
+| **500** | **182** | **392.6** | **1,963 字** | **73.64%** | **78.18%** | **0.7568** |
+| 800 | 101 | 667.4 | 3,337 字 | 74.55% | 78.18% | 0.7606 |
 
 `top-5 上下文约 = 平均字符数 × 5`，只估算正文体积，不含标题、引用标记与实际截断；
 运行期还会受 `AGENTIC_MAX_CONTEXT_CHARS`（默认 12000）约束。500 → 800 时平均
-chunk 字符数增加 **67.5%**（643.2 / 383.9），top-5 上下文同步增加 **67.5%**，
-而 BM25 hit@1 只提升 **1.82pt**（72.73% → 74.55%），MRR 提升 0.0091
-（0.7515 → 0.7606）。
+chunk 字符数增加 **70.0%**（667.4 / 392.6），top-5 上下文同步增加 **70.0%**，
+而 BM25 hit@1 只提升 **0.91pt**（73.64% → 74.55%），MRR 提升 0.0038
+（0.7568 → 0.7606）。
 
 需要明确：**没有在 GPU 上实测 800 字符的端到端延迟**，上表也不含 Reranker 与
 LLM 耗时，不能据此宣称 800 更快或更慢。当前继续选 500 的理由：
 
-1. 精度增益小（hit@1 +1.82pt），上下文体积却增加约 2/3，Reranker 与 LLM 的
+1. 精度增益小（hit@1 +0.91pt），上下文体积却增加约 70%，Reranker 与 LLM 的
    token 成本同步上升；
 2. 500 在 CPU 精排与 12k 上下文字符预算下更稳，长表格/代码块另有拆块保护；
 3. 300 过细会拆散完整制度条款，hit@1 反而最低。
@@ -355,7 +354,7 @@ LLM 耗时，不能据此宣称 800 更快或更慢。当前继续选 500 的理
 复验条件：换到 GPU 批处理，或调整 `RERANK_TOP_K` / `AGENTIC_MAX_CONTEXT_CHARS`
 后，重跑 `eval_chunking.py` + `eval_end_to_end.py`，同时看 hit@1、端到端 P95 和
 平均成本；只有「hit@1 增益 ≥ 2pt 且 P95/成本不超预算」才考虑切到 800。完整实验
-见 `backend/output/chunking_result.md`。
+见 `backend/output/chunking_result.md`（2026-12-16 重跑，当前评测构造器 15 文档）。
 
 ### 评测结果 JSON 与质量门禁
 
@@ -365,8 +364,9 @@ LLM 耗时，不能据此宣称 800 更快或更慢。当前继续选 500 的理
 - `eval_end_to_end.py` 写 `backend/output/end_to_end_result.json`
   （`suite=end_to_end`，summary 含 n / reranker 配置 / 正确率 / 引用指标 /
   latency / tokens / cost）。
-- `baseline_retrieval.json` / `baseline_end_to_end.json` 的数字来自上一轮
-  Markdown 记录；**代码变更后必须重跑评测刷新**，否则门禁比较的是旧基线。
+- `baseline_retrieval.json` / `baseline_end_to_end.json` 仍是旧语料/旧配置（402 chunks、端到端 Reranker OFF）的记录；
+  **2026-12-16 全量重跑已生成新的 `eval_result.json` / `end_to_end_result.json`，但当前门禁结果 FAIL**
+  （端到端 6/66 条 `low_rerank` 拒答，详见“评测结果”）；修复前不要声称门禁通过。
 - 门禁 fail-closed：文件缺失、JSON 非法、suite 不匹配、指标缺失或 NaN/Inf 都返回 1：
 
 ```bash
@@ -402,7 +402,7 @@ created_at`，不含 tenant / owner / 答案内容。
 - RRF 只依赖排名，不需要把 BM25 与余弦分数强行换算到统一量纲；
 - CrossEncoder 只处理粗排后的少量候选，提高首位精度；超时后回退 RRF，避免精排成为
   单点故障；
-- 完整管线 top-1 比单路最优高 1.82pt，同时保留 top-5 召回能力。
+- 完整管线 top-1 比单路最优高 10.91pt（76.36% vs 向量-only 65.45%，当前重建语料；受 1.5s 精排超时降级抖动影响），同时保留 top-5 召回能力。
 
 ### 文档、异步入库与增量更新
 
@@ -451,29 +451,47 @@ created_at`，不含 tenant / owner / 答案内容。
 
 ## 评测结果
 
-自建评测集 **110 条**（基线直配 / 同义改写 / 跨语言 / 多主题干扰 / 反向否定，5 类各 22 条），知识库 **402 chunks**（合成 + 真实公开语料）。
+> **最新完整评测：2026-12-16**（当前代码；独立 PostgreSQL 库 `rag_eval_db` + Redis DB1；CPU 推理；BGE 模型离线缓存；DeepSeek LLM）。
+> 评测语料由当前脚本重建：**15 文档 / 616 chunks**（10 篇合成多主题文档 + 5 篇真实公开文档片段）；评测集 **110 条**（5 类各 22 条）与端到端 **66 条**（22 个事实 × 直配/同义/否定）。
+> 总耗时 **38 分 24 秒**（切分 3s、检索 1340s、端到端 602s、RAGAS 163s、性能基准 193s、反馈 2s）。
+> 旧记录（402 chunks / 22 文档、端到端 Reranker OFF）与本轮不是同一语料/配置，不能直接横向比较；结果文件见 `backend/output/`。
 
-> ⚠️ **数字时效**：下表采集于 query prefix（`EMBEDDING_QUERY_PREFIX`）、置信度语义（Critic 归一化 / 无 Critic 时默认值）、检索上下文去重与预算、rerank 索引锁等改动**之前**，代表的是当时的配置，不是当前代码的最新结果；上述改动都影响检索与生成路径，重新评测前请勿把它当作当前配置的基线。本轮没有重跑评测集。
-
-### 检索质量（四组消融）
+### 检索质量（四组消融，616 chunks / 110 条）
 
 | 方案 | top-1 | top-3 | top-5 | MRR | nDCG@5 |
 |---|---|---|---|---|---|
-| BM25-only | 70.91% | 76.36% | 77.27% | 0.7371 | 0.7462 |
-| 向量-only | 72.73% | 82.73% | 83.64% | 0.7780 | 0.7924 |
-| BM25 + 向量 | 69.09% | 81.82% | 89.09% | 0.7632 | 0.7943 |
-| **完整 + Reranker** | **74.55%** | **82.73%** | **84.55%** | **0.7889** | **0.8026** |
+| BM25-only | 60.91% | 74.55% | 74.55% | 0.6727 | 0.6916 |
+| 向量-only | 65.45% | 77.27% | 79.09% | 0.7162 | 0.7354 |
+| BM25 + 向量 | 62.73% | 73.64% | 78.18% | 0.6897 | 0.7129 |
+| **完整 + Reranker** | **76.36%** | **85.45%** | **86.36%** | **0.8033** | **0.8186** |
+
+完整管线对 top-1 的提升仍然明显（76.36% vs 向量-only 65.45%，+10.91pt），但检索阶段记录到 **204 次 Reranker 超时降级**，`1.5s` 超时配置下的指标存在抖动。
+
+### 查询增强对比（完整管线）
+
+| 分组 | 方案 | top-1 | top-3 | top-5 | MRR | nDCG@5 |
+|---|---|---|---|---|---|---|
+| 全量（110 条） | baseline | 77.27% | 86.36% | 86.36% | 0.8106 | 0.8241 |
+| 全量（110 条） | +查询改写 | 69.09% | 83.64% | 86.36% | 0.7594 | 0.7857 |
+| 全量（110 条） | +HyDE | 70.91% | 78.18% | 80.91% | 0.7468 | 0.7624 |
+| 复杂子集（66 条） | baseline | 65.15% | 80.30% | 80.30% | 0.7146 | 0.7372 |
+| 复杂子集（66 条） | +查询改写 | 54.55% | 74.24% | 78.79% | 0.6394 | 0.6767 |
+| 复杂子集（66 条） | +HyDE | 54.55% | 65.15% | 69.70% | 0.6008 | 0.6247 |
+
+本轮查询改写与 HyDE 均未超过 baseline。另外，同一完整管线配置在四组消融中 top-1 为 76.36%，在增强 baseline 中为 77.27%，说明 Reranker 超时/回退时序会造成同配置的结果抖动；因此本轮不能把查询增强当作正向收益结论。
 
 ### 生成质量（RAGAS，44 样本）
 
 | 指标 | 数值 |
 |---|---|
-| faithfulness（忠实度） | 0.6924 |
-| answer_relevancy（相关性） | 0.6156 |
-| context_precision（上下文精确度） | 0.7853 |
-| context_recall（上下文召回率） | 0.8409 |
+| faithfulness（忠实度） | 0.8259 |
+| answer_relevancy（相关性） | 0.5259 |
+| context_precision（上下文精确度） | 0.6674 |
+| context_recall（上下文召回率） | 0.7727 |
 
-### 端到端 QA（66 条，可复现脚本）
+RAGAS 阶段记录到 **43 次 Reranker 超时告警**（44 样本），分数同样受当前 CPU 精排超时配置影响。
+
+### 端到端 QA（66 条，当前 Reranker ON）
 
 `backend/scripts/eval_end_to_end.py` 使用 22 个事实 × 直配/同义/否定 3 种问法，
 每条都有标准答案和期望证据，统计：
@@ -488,32 +506,44 @@ cd backend
 python scripts/eval_end_to_end.py --limit 66
 ```
 
-结果写入 `backend/output/end_to_end_result.md`。脚本在缺少真实数据库或 API Key 时
-直接退出，不生成占位分数。
+结果写入 `backend/output/end_to_end_result.md` / `.json`。脚本在缺少真实数据库或 API Key 时直接退出，不生成占位分数。
 
-本次真实运行结果：
+本次真实运行结果（66 条，`rerank_top_k=30, rerank_timeout=1.5s`）：
 
-| 配置 | 样本 | 正确率 | 命中率 | 引用校验 | 平均延迟 | P50 | P95 | 平均成本 |
-|---|---|---|---|---|---|---|---|---|
-| 完整 Agentic，Reranker OFF | 66 | 100% | 100% | 100% | 6.60s | 5.35s | 14.88s | ¥0.0166 |
-| 完整 Agentic，Reranker ON | 5 | 100% | 100% | 100% | 12.56s | 5.77s | 32.69s | ¥0.0103 |
+| 配置 | 样本 | 正确率 | 命中率 | 引用校验 | 引用召回 | 引用精确度 | 平均延迟 | P50 | P95 | 平均成本 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 完整 Agentic，Reranker ON | 66 | 90.91% | 96.97% | 90.91% | 89.39% | 18.78% | 7.90s | 4.84s | 19.88s | ¥0.0119 |
 
-当前 CPU 环境下，Reranker 20 候选的推理内存和耗时不适合连续跑 66 条，因此全量
-端到端结果明确记录为 `Reranker=False`；另有 5 条开启 Reranker 的冒烟对照。
-`citation_precision` 在 66 条结果中为 33.43%，因为一条答案可能合法引用多个相关片段，
-而评测标签只把一个“期望证据关键词”算作相关；引用有效率和引用召回均为 100%。
+- 本轮 `answer_correctness` 为 60/66，`citation_valid_rate` 为 60/66；失败的是第 10、17、22、27、47、65 条，均表现为 `citations=0`、`citation_valid=False`。
+- 复现第 10 条可确认：期望证据其实在 top-1 结果中（向量分 0.5555 且包含期望关键词），但某个极低的精排分 `max(rerank)=0.001` 满足 `> 0`，触发证据门限 `low_rerank`（阈值 0.10），Synthesizer 跳过 LLM 直接拒答，最终 Judge 判 0、引用为空。这 6 条失败同时导致 `citation_recall=89.39%` 与 `citation_precision=18.78%`。
+- 端到端阶段同样记录到 **66 次 Reranker 超时告警**（每条样本均至少一次）；`rerank_timeout=1.5s` 对 CPU 精排偏紧，且其部分结果与证据门限耦合，是本轮需要优先修复的问题。
+- 质量门禁结果因此为 **FAIL**：
 
-### 性能基准（CPU 推理）
+```text
+[PASS] retrieval/hit_rate@1: 0.7455 -> 0.7636 (drop -0.0181)
+[PASS] retrieval/mrr: 0.7889 -> 0.8033 (drop -0.0144)
+[PASS] retrieval/ndcg_at_5: 0.8026 -> 0.8186 (drop -0.0160)
+[FAIL] end_to_end/answer_correctness: 1.0000 -> 0.9091 (drop +0.0909)
+[FAIL] end_to_end/citation_valid_rate: 1.0000 -> 0.9091 (drop +0.0909)
+[INFO] latency_p95_ms: 19876.75
+[INFO] avg_cost_cny: 0.011890181818181819
+[eval-gate] FAIL (max_drop=0.02)
+```
+
+旧基线 `baseline_end_to_end.json` 是 `Reranker=False`、旧语料下的 66/66 结果；在修复证据门限交互问题并重跑后，才适合刷新基线并重新判定门禁。
+
+### 性能基准（CPU 推理，30 条采样查询）
 
 | 指标 | 数值 |
 |---|---|
-| Reranker OFF P50 | 51ms |
-| Reranker ON P50 | 1487ms（精排为瓶颈） |
-| 超时降级后 P99 | 1.63s（降前 3.13s） |
-| BM25 快照加载 | 25ms（vs 全量重建 838ms，提速 ~70×） |
+| Reranker OFF | P50 **82.90ms**，P95 123.43ms，P99 126.94ms，均值 86.74ms |
+| Reranker ON | P50 **1623.69ms**，P95 1663.98ms，P99 1665.50ms，均值 1623.99ms（阶段均值 2825ms） |
+| 并发吞吐（Reranker ON） | 1 并发 0.52 q/s；4 并发 1.91 q/s；8 并发 2.93 q/s |
+| BM25 索引维护（616 chunks） | 全量重建 206.35ms；增量新增 15.16ms；增量删除 0.61ms |
 
-> 完整数据见 `backend/output/eval_result.md`、`ragas_result.md`、`benchmark.md`、
-> `chunking_result.md`。
+基准阶段记录到 **97 次 Reranker 超时降级告警**；`Reranker ON` 的均值已贴近 `1.5s` 超时护栏，说明当前 CPU 环境下精排收益与超时回退需要重新权衡（例如提高超时、降低候选数或改用 GPU）。
+
+> 完整数据见 `backend/output/eval_result.md`、`end_to_end_result.md`、`ragas_result.md`、`benchmark.md`、`chunking_result.md`。
 
 ## 踩坑与错误复盘
 
@@ -526,6 +556,7 @@ python scripts/eval_end_to_end.py --limit 66
 | 权限只做“登录校验” | 任意登录用户都能搜索、删除他人文档 | 增加 tenant/owner 字段并同时过滤 SQL、BM25 和向量候选 |
 | 引用看似存在但不可核验 | LLM 可输出不存在的 `[9]` 或完全省略引用 | 程序按本次 chunks 重建引用，越界/缺失时 fail-closed |
 | 评测指标错位 | answer relevancy 不是答案正确率 | 新增 66 条标准答案 QA，单独统计 correctness、引用、延迟和成本 |
+| CPU 精排超时与证据门限耦合 | 1.5s 超时频繁降级；6/66 条命中期望证据但 `max(rerank)=0.001` 触发 `low_rerank` 拒答 | 2026-12-16 全量评测新增的已知问题，待修复证据门限与超时降级交互后重跑基线 |
 
 ---
 
@@ -671,7 +702,7 @@ Critic 摘要展示条数同样来自配置 `CRITIC_MAX_CHUNKS`（默认 20）�
 
 ```bash
 cd backend
-../.venv/Scripts/python.exe -m pytest tests/ -q                   # 936 passed, 7 skipped
+../.venv/Scripts/python.exe -m pytest tests/ -q                   # 937 passed, 7 skipped
 ../.venv/Scripts/python.exe -m pytest tests/ -q -m "not subprocess"  # 跳过 4 个 subprocess 用例（开发内循环用）
 node --test tests/frontend_app.test.mjs                           # 11 passed
 ```
@@ -759,7 +790,7 @@ agentic-rag-system/
 │   ├── alembic/                 # 版本化迁移
 │   ├── scripts/                 # retrieval / ragas / end-to-end / chunking / benchmark
 │   ├── static/                  # 前端 SPA
-│   ├── tests/                   # 936 默认 pytest 用例（另 7 个 PG 集成用例默认跳过）+ Node 前端行为用例
+│   ├── tests/                   # 937 默认 pytest 用例（另 7 个 PG 集成用例默认跳过）+ Node 前端行为用例
 │   └── output/                  # 评测结果
 ├── backend/Dockerfile           # 应用镜像
 ├── monitoring/                  # Prometheus / Alertmanager
