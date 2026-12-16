@@ -183,7 +183,7 @@ async def hybrid_search(
     filters 为可选元数据过滤（document_ids / file_types / metadata）。
     """
     from app.services.embedding import embedding_service
-    from app.services.retriever import retriever
+    from app.services.retriever import enhancement_uses_llm, retriever
 
     if len(query) > _MAX_QUERY_CHARS:
         raise ToolError(f"query 过长（>{_MAX_QUERY_CHARS} 字符），请精简后重试")
@@ -192,17 +192,26 @@ async def hybrid_search(
 
     async with AsyncSessionLocal() as db:
         scope = await _caller_scope(ctx, db)
-        _enforce_mcp_limits("hybrid_search", ctx, scope)
+        # R10-1：hybrid_search 默认 enhance="auto"，查询改写/HyDE 任一启用时会调用 LLM，
+        # 必须同步消费配额；检索调用必须包在 track_usage() 内，否则成本预算永远累计为 0。
+        _enforce_mcp_limits(
+            "hybrid_search",
+            ctx,
+            scope,
+            consume_llm_quota=enhancement_uses_llm(retriever),
+            operation="MCP hybrid_search",
+        )
         try:
             query_embedding = await asyncio.to_thread(embedding_service.embed_query, query)
-            results = await retriever.hybrid_search(
-                query,
-                query_embedding,
-                db,
-                top_k=top_k,
-                access_scope=scope,
-                filters=parsed_filters,
-            )
+            with track_usage():
+                results = await retriever.hybrid_search(
+                    query,
+                    query_embedding,
+                    db,
+                    top_k=top_k,
+                    access_scope=scope,
+                    filters=parsed_filters,
+                )
         except LLMCostLimitError as exc:
             raise ToolError(str(exc)) from exc
 

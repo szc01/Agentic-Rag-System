@@ -12,7 +12,7 @@
 | 端到端 QA | 66 条：正确率 **100%**、引用校验通过率 **100%**、P50 **5.35s**、平均成本 **¥0.0166/次**（本次关闭 Reranker） |
 | 性能治理 | Reranker 超时降级使 P99 从 3.13s → **1.63s**；BM25 快照冷启动提速 **~70×**（838ms→25ms） |
 | 安全隔离 | 租户/所有者过滤覆盖文档、BM25、向量检索、反馈、报告与看板；PII 脱敏与注入检测 |
-| 测试覆盖 | **928** 个 pytest 用例（含权限隔离、PII、注入、引用伪造、任务重试、元数据过滤、MCP 端到端、限流与成本预算、集成栈静态护栏）+ **11** 个 Node 前端行为用例；另有 7 个真实 PG+pgvector 集成用例默认跳过（显式开启后运行） |
+| 测试覆盖 | **936** 个 pytest 用例（含权限隔离、PII、注入、引用伪造、任务重试、元数据过滤、MCP 端到端、限流与成本预算、集成栈静态护栏）+ **11** 个 Node 前端行为用例；另有 7 个真实 PG+pgvector 集成用例默认跳过（显式开启后运行） |
 | 评测体系 | **110** 条检索题 + **66** 条端到端 QA + 切分策略对比 + RAGAS + 性能基准 |
 
 ## 技术栈
@@ -31,7 +31,7 @@
 
 - **工具集成安全隔离**：MCP 端点加 ASGI 鉴权中间件（复用业务侧令牌校验），会话 ID 加调用方归属前缀实现物理隔离；核心能力以标准 MCP 工具暴露（Streamable HTTP + stdio 双通道），外部 Agent 可发现并调用。
 
-- **可量化评测体系**：自建 110 条检索题 + 66 条端到端 QA，执行四组消融、切分策略对比、RAGAS、答案正确率、引用准确率、延迟和成本评测；928 个默认 pytest 用例覆盖检索降级、流式事件、权限隔离、PII、注入、限流配额、成本预算、MCP 工具与集成测试栈护栏（另有 7 个真实 PG+pgvector 集成用例默认跳过），并有 11 个 Node 内置 `node:test` 用例加载真实前端脚本验证登出清理、SSE 中断重试与停止生成。
+- **可量化评测体系**：自建 110 条检索题 + 66 条端到端 QA，执行四组消融、切分策略对比、RAGAS、答案正确率、引用准确率、延迟和成本评测；936 个默认 pytest 用例覆盖检索降级、流式事件、权限隔离、PII、注入、限流配额、成本预算、MCP 工具与集成测试栈护栏（另有 7 个真实 PG+pgvector 集成用例默认跳过），并有 11 个 Node 内置 `node:test` 用例加载真实前端脚本验证登出清理、SSE 中断重试与停止生成。
 
 - **租户/所有者数据隔离**：`tenant_id + owner_id` 下推到文档 CRUD、BM25 候选、pgvector WHERE、引用回填、反馈、报告和看板；用户 B 无法搜索、删除或反馈用户 A 的文档。
 
@@ -189,7 +189,7 @@ pip install --require-hashes -r requirements-ci.txt     # 运行期 + 测试/评
 | `SEARCH_STREAM_RATE_LIMIT_MAX_REQUESTS` | `30` | `POST /api/search/chat/stream` 每用户短窗口上限 |
 | `REPORT_GENERATE_RATE_LIMIT_MAX_REQUESTS` | `20` | `POST /api/reports/generate` 每用户短窗口上限 |
 | `MCP_TOOL_RATE_LIMIT_MAX_REQUESTS` | `60` | MCP 每个工具每用户短窗口上限（四个工具均纳入） |
-| `LLM_REQUEST_QUOTA_MAX_REQUESTS` | `100` | 每用户 LLM 请求配额；REST agentic 搜索/流式、报告生成、MCP `agentic_search`/`generate_report` 计数 |
+| `LLM_REQUEST_QUOTA_MAX_REQUESTS` | `100` | 每用户 LLM 请求配额；REST 搜索/对话/流式（`use_agentic=true`，或 `use_agentic=false` 但查询改写/HyDE 增强实际生效时）、报告生成、MCP `agentic_search`/`generate_report`，以及可能触发查询增强的 MCP `hybrid_search` 计数；增强关闭的纯检索不计数 |
 | `LLM_REQUEST_QUOTA_WINDOW_SECONDS` | `3600` | LLM 配额窗口（秒） |
 | `LLM_COST_LIMIT_ENABLED` | `true` | 单次请求 LLM 成本预算开关（按 `usage.py` 的 token 单价估算口径） |
 | `LLM_MAX_REQUEST_COST_CNY` | `1.0` | 单次请求累计成本上限（人民币）；达到后下一次 LLM 调用前短路 |
@@ -204,6 +204,9 @@ pip install --require-hashes -r requirements-ci.txt     # 运行期 + 测试/评
   Critic / Synthesizer / QueryEnhancer 及 HyDE 增强的宽泛降级均显式重抛，不会用伪造
   答案冒充成功。REST 返回 429、SSE 发 `error` 事件、MCP 抛 `ToolError`、后台报告
   `status=failed` 且 `error` 含 `LLMCostLimitError`。
+- 查询增强（rewrite / HyDE）会实际调用 LLM：MCP `hybrid_search` 的检索调用包在
+  `track_usage()` 内，且在查询增强生效时消费每用户 LLM 配额；REST 单轮
+  （`use_agentic=false`）在查询增强生效时同样计入配额，增强关闭的纯检索不扣配额。
 - 防复发回归：`backend/tests/test_rate_limit_cost.py` 覆盖 fake Redis 跨实例共享、
   Redis 失败回退与单次告警、限流 429/Retry-After、SSE 429、每用户配额隔离与窗口
   重置（注入时钟）、MCP `ToolError`、成本上限阻断后续 LLM 调用、错误查询日志与
@@ -229,7 +232,7 @@ pip install --require-hashes -r requirements-ci.txt       # 运行期 + ruff / m
 ruff check backend/app backend/tests backend/scripts      # 当前 0 error
 python -m mypy                                            # 只检查 pyproject.toml 固定范围
 pre-commit install && pre-commit run --all-files
-cd backend && python -m pytest tests/ -q                  # 928 passed, 7 skipped
+cd backend && python -m pytest tests/ -q                  # 936 passed, 7 skipped
 node --test backend/tests/frontend_app.test.mjs          # 11 passed（Node 22+ 内置 test runner，无 npm 依赖）
 ```
 
@@ -668,8 +671,8 @@ Critic 摘要展示条数同样来自配置 `CRITIC_MAX_CHUNKS`（默认 20）�
 
 ```bash
 cd backend
-../.venv/Scripts/python.exe -m pytest tests/ -q                   # 928 passed, 7 skipped
-../.venv/Scripts/python.exe -m pytest tests/ -q -m "not subprocess"  # 924 passed, 4 deselected, 7 skipped
+../.venv/Scripts/python.exe -m pytest tests/ -q                   # 936 passed, 7 skipped
+../.venv/Scripts/python.exe -m pytest tests/ -q -m "not subprocess"  # 跳过 4 个 subprocess 用例（开发内循环用）
 node --test tests/frontend_app.test.mjs                           # 11 passed
 ```
 
@@ -756,7 +759,7 @@ agentic-rag-system/
 │   ├── alembic/                 # 版本化迁移
 │   ├── scripts/                 # retrieval / ragas / end-to-end / chunking / benchmark
 │   ├── static/                  # 前端 SPA
-│   ├── tests/                   # 928 默认 pytest 用例（另 7 个 PG 集成用例默认跳过）+ Node 前端行为用例
+│   ├── tests/                   # 936 默认 pytest 用例（另 7 个 PG 集成用例默认跳过）+ Node 前端行为用例
 │   └── output/                  # 评测结果
 ├── backend/Dockerfile           # 应用镜像
 ├── monitoring/                  # Prometheus / Alertmanager

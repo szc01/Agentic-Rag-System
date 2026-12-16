@@ -22,6 +22,25 @@ jieba.setLogLevel(logging.WARNING)
 RRF_K = 60
 
 
+def enhancement_uses_llm(retriever_obj, enhance: str = "auto") -> bool:
+    """判断给定检索器在该 enhance 模式下是否可能调用 LLM。
+
+    真实 ``HybridRetriever`` 走 ``enhancement_uses_llm`` 方法；测试替身若未实现
+    该方法也没有开关属性，按纯检索（False）处理，避免破坏既有 fake 用例。
+    """
+    method = getattr(retriever_obj, "enhancement_uses_llm", None)
+    if callable(method):
+        return bool(method(enhance))
+    if enhance == "none":
+        return False
+    if enhance in ("rewrite", "hyde"):
+        return True
+    return bool(
+        getattr(retriever_obj, "query_rewrite_enabled", False)
+        or getattr(retriever_obj, "hyde_enabled", False)
+    )
+
+
 def _record_rerank_request(result: str) -> None:
     """Reranker 结果计数（低基数 label：ok/fallback/error）。"""
     try:
@@ -693,6 +712,16 @@ class HybridRetriever:
             return False, True
         # "auto"：读配置开关
         return self.query_rewrite_enabled, self.hyde_enabled
+
+    def enhancement_uses_llm(self, enhance: str = "auto") -> bool:
+        """该 enhance 模式是否可能调用 LLM（rewrite / HyDE 任一启用）。
+
+        REST 单轮检索与 MCP ``hybrid_search`` 用它决定是否消费每用户 LLM 配额；
+        与 ``hybrid_search`` 内部 ``_resolve_enhance("auto")`` 读同一份实例开关，
+        避免调用方与检索实现的口径漂移。
+        """
+        use_rewrite, use_hyde = self._resolve_enhance(enhance)
+        return bool(use_rewrite or use_hyde)
 
     def _diversity_config(self) -> tuple[bool, float, int]:
         """读取去重/配额/MMR 配置并做边界钳制（调用时读取，便于测试 monkeypatch）。"""

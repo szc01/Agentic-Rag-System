@@ -25,7 +25,7 @@ from app.rate_limit import (
     search_stream_limiter,
 )
 from app.services.llm import LLMCostLimitError
-from app.services.retriever import retriever
+from app.services.retriever import enhancement_uses_llm, retriever
 from app.services.embedding import embedding_service
 from app.security_guard import guard_user_input, redact_pii
 from app.usage import track_usage
@@ -40,6 +40,11 @@ from app.services.evidence import has_sufficient_evidence
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
+
+
+def _search_may_call_llm(use_agentic: bool) -> bool:
+    """该搜索入口是否可能调用 LLM：agentic 必调；单轮仅在查询增强启用时调。"""
+    return bool(use_agentic or enhancement_uses_llm(retriever))
 
 
 def _enforce_search_limits(
@@ -328,7 +333,7 @@ async def search(
         access_scope,
         search_get_limiter,
         "搜索请求过于频繁",
-        consume_llm_quota=use_agentic,
+        consume_llm_quota=_search_may_call_llm(use_agentic),
         operation="搜索问答",
     )
     try:
@@ -367,7 +372,7 @@ async def chat(
         access_scope,
         search_chat_limiter,
         "对话请求过于频繁",
-        consume_llm_quota=request.use_agentic,
+        consume_llm_quota=_search_may_call_llm(request.use_agentic),
         operation="搜索问答",
     )
     try:
@@ -546,7 +551,7 @@ async def chat_stream(
         access_scope,
         search_stream_limiter,
         "流式对话请求过于频繁",
-        consume_llm_quota=request.use_agentic,
+        consume_llm_quota=_search_may_call_llm(request.use_agentic),
         operation="流式问答",
     )
     history = normalize_history(request.history)

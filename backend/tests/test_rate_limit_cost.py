@@ -128,6 +128,23 @@ class _FakeLLM:
         yield self.response
 
 
+class _UsageRecordingLLM(_FakeLLM):
+    """记录每次真正进入底层 LLM 时是否存在 usage 上下文及当时累计成本。"""
+
+    def __init__(self, prompt_tokens: int = 1_000_000, completion_tokens: int = 0):
+        super().__init__(prompt_tokens=prompt_tokens, completion_tokens=completion_tokens)
+        self.usage_ctx_present: list[bool] = []
+        self.cost_seen: list[float] = []
+
+    async def ainvoke(self, _messages):
+        from app.usage import _current_usage, current_usage_cost_cny
+
+        self.usage_ctx_present.append(_current_usage.get() is not None)
+        self.cost_seen.append(current_usage_cost_cny())
+        self.calls += 1
+        return self.response
+
+
 def _search_result() -> dict:
     return {
         "answer": "a",
@@ -720,6 +737,269 @@ class TestMcpLimitsAndCost:
         with pytest.raises(ToolError) as excinfo:
             await mcp.call_tool("agentic_search", {"question": "q"})
         assert "成本预算超限" in str(excinfo.value)
+
+
+# ── 5b. R10-1：MCP / REST 单轮检索的 LLM 配额与成本预算覆盖 ────────────
+
+
+class TestR10LlmQuotaCoverage:
+    """R10-1 回归：查询增强（rewrite/HyDE）会调 LLM，凡是可能触发 LLM 的检索入口
+    都必须处于 track_usage() 内并消费每用户 LLM 配额；纯检索（增强关闭）不消费。
+    """
+
+    @staticmethod
+    def _patch_rest_search(monkeypatch, search_mod):
+        calls = []
+
+        async def fake_search_and_log(
+            q, top_k, use_agentic, db, history=None, thread_id=None,
+            access_scope=None, filters=None,
+        ):
+            calls.append(q)
+            return _search_result()
+
+        monkeypatch.setattr(search_mod, "_search_and_log", fake_search_and_log)
+        return calls
+
+    @staticmethod
+    def _patch_rest_stream(monkeypatch, search_mod):
+        calls = []
+
+        async def fake_stream(*args, **kwargs):
+            calls.append(kwargs)
+            yield ("token", json.dumps("hi", ensure_ascii=False))
+            yield ("done", json.dumps({"answer": "hi"}, ensure_ascii=False))
+
+        monkeypatch.setattr(search_mod, "_stream_search", fake_stream)
+        return calls
+
+    @staticmethod
+    async def _fake_scope(_ctx, _db):
+        from app.access import AccessScope
+
+        return AccessScope("t1", 1, False, False)
+
+    async def test_mcp_hybrid_search_cost_limit_blocks_second_llm_call(
+        self, monkeypatch
+    ):
+        from mcp.server.mcpserver.exceptions import ToolError
+
+        import app.mcp_server as ms
+        from app.mcp_server import mcp
+        from app.services import query_enhance as qe
+        from app.services.embedding import embedding_service
+        from app.services.retriever import retriever
+
+        async def no_index(_db):
+            return None
+
+        async def no_vector(*_args, **_kwargs):
+            return []
+
+        async def no_hydrate(*_args, **_kwargs):
+            return []
+
+        fake_llm = _UsageRecordingLLM(prompt_tokens=1_000_000)
+        monkeypatch.setattr(qe.query_enhancer, "llm", fake_llm)
+        monkeypatch.setattr(ms, "AsyncSessionLocal", lambda: _McpSession())
+        monkeypatch.setattr(ms, "_caller_scope", self._fake_scope)
+        monkeypatch.setattr(retriever, "query_rewrite_enabled", True)
+        monkeypatch.setattr(retriever, "hyde_enabled", True)
+        monkeypatch.setattr(retriever, "ensure_index", no_index)
+        monkeypatch.setattr(retriever, "_bm25_search", lambda *_a, **_k: [])
+        monkeypatch.setattr(retriever, "_vector_search", no_vector)
+        monkeypatch.setattr(retriever, "_hydrate_results", no_hydrate)
+        monkeypatch.setattr(embedding_service, "embed_query", lambda _q: [0.1])
+        monkeypatch.setattr(settings, "mcp_tool_rate_limit_max_requests", 100)
+        monkeypatch.setattr(settings, "llm_request_quota_max_requests", 100)
+        monkeypatch.setattr(settings, "llm_cost_limit_enabled", True)
+        monkeypatch.setattr(settings, "llm_max_request_cost_cny", 0.5)
+        monkeypatch.setattr(settings, "llm_input_price_cny_per_million", 1.0)
+        monkeypatch.setattr(settings, "llm_output_price_cny_per_million", 1.0)
+
+        with pytest.raises(ToolError) as excinfo:
+            await mcp.call_tool("hybrid_search", {"query": "成本"})
+        assert "成本预算超限" in str(excinfo.value)
+        assert fake_llm.calls == 1
+        assert fake_llm.usage_ctx_present == [True]
+
+    async def test_mcp_hybrid_search_enhancement_consumes_llm_quota(
+        self, monkeypatch
+    ):
+        from mcp.server.mcpserver.exceptions import ToolError
+
+        import app.mcp_server as ms
+        from app.mcp_server import mcp
+        from app.services.embedding import embedding_service
+        from app.services.retriever import retriever
+        from app.usage import _current_usage
+
+        calls = []
+        ctx_present = []
+
+        async def fake_hybrid(*_args, **kwargs):
+            ctx_present.append(_current_usage.get() is not None)
+            calls.append(kwargs)
+            return []
+
+        monkeypatch.setattr(ms, "AsyncSessionLocal", lambda: _McpSession())
+        monkeypatch.setattr(ms, "_caller_scope", self._fake_scope)
+        monkeypatch.setattr(retriever, "query_rewrite_enabled", True)
+        monkeypatch.setattr(retriever, "hyde_enabled", False)
+        monkeypatch.setattr(retriever, "hybrid_search", fake_hybrid)
+        monkeypatch.setattr(embedding_service, "embed_query", lambda _q: [0.1])
+        monkeypatch.setattr(settings, "mcp_tool_rate_limit_max_requests", 100)
+        monkeypatch.setattr(settings, "llm_request_quota_max_requests", 1)
+
+        first = await mcp.call_tool("hybrid_search", {"query": "q"})
+        assert first.is_error is False
+        with pytest.raises(ToolError) as excinfo:
+            await mcp.call_tool("hybrid_search", {"query": "q"})
+        assert "LLM 请求配额已用尽" in str(excinfo.value)
+        assert len(calls) == 1
+        assert ctx_present == [True]
+
+    async def test_mcp_hybrid_search_pure_retrieval_skips_llm_quota(
+        self, monkeypatch
+    ):
+        import app.mcp_server as ms
+        from app.mcp_server import mcp
+        from app.services.embedding import embedding_service
+        from app.services.retriever import retriever
+        from app.usage import _current_usage
+
+        calls = []
+        ctx_present = []
+
+        async def fake_hybrid(*_args, **kwargs):
+            ctx_present.append(_current_usage.get() is not None)
+            calls.append(kwargs)
+            return []
+
+        monkeypatch.setattr(ms, "AsyncSessionLocal", lambda: _McpSession())
+        monkeypatch.setattr(ms, "_caller_scope", self._fake_scope)
+        monkeypatch.setattr(retriever, "query_rewrite_enabled", False)
+        monkeypatch.setattr(retriever, "hyde_enabled", False)
+        monkeypatch.setattr(retriever, "hybrid_search", fake_hybrid)
+        monkeypatch.setattr(embedding_service, "embed_query", lambda _q: [0.1])
+        monkeypatch.setattr(settings, "mcp_tool_rate_limit_max_requests", 100)
+        monkeypatch.setattr(settings, "llm_request_quota_max_requests", 1)
+
+        first = await mcp.call_tool("hybrid_search", {"query": "q"})
+        second = await mcp.call_tool("hybrid_search", {"query": "q"})
+        assert first.is_error is False
+        assert second.is_error is False
+        assert len(calls) == 2
+        assert ctx_present == [True, True]
+
+    def test_rest_get_single_round_enhancement_consumes_llm_quota(
+        self, monkeypatch, fake_db
+    ):
+        from app import app as fastapi_app
+        from app.api import search as search_mod
+        from app.services.retriever import retriever
+
+        fake_db(None)
+        calls = self._patch_rest_search(monkeypatch, search_mod)
+        monkeypatch.setattr(retriever, "query_rewrite_enabled", True)
+        monkeypatch.setattr(retriever, "hyde_enabled", False)
+        monkeypatch.setattr(settings, "search_rate_limit_max_requests", 100)
+        monkeypatch.setattr(settings, "llm_request_quota_max_requests", 1)
+
+        client = TestClient(fastapi_app)
+        params = {"q": "q", "use_agentic": "false"}
+        assert client.get("/api/search", params=params).status_code == 200
+        blocked = client.get("/api/search", params=params)
+        assert blocked.status_code == 429
+        assert "LLM 请求配额已用尽" in blocked.json()["detail"]
+        assert int(blocked.headers["retry-after"]) >= 1
+        assert len(calls) == 1
+
+    def test_rest_chat_single_round_enhancement_consumes_llm_quota(
+        self, monkeypatch, fake_db
+    ):
+        from app import app as fastapi_app
+        from app.api import search as search_mod
+        from app.services.retriever import retriever
+
+        fake_db(None)
+        calls = self._patch_rest_search(monkeypatch, search_mod)
+        monkeypatch.setattr(retriever, "query_rewrite_enabled", False)
+        monkeypatch.setattr(retriever, "hyde_enabled", True)
+        monkeypatch.setattr(settings, "search_chat_rate_limit_max_requests", 100)
+        monkeypatch.setattr(settings, "llm_request_quota_max_requests", 1)
+
+        client = TestClient(fastapi_app)
+        body = {"question": "q", "use_agentic": False}
+        assert client.post("/api/search/chat", json=body).status_code == 200
+        blocked = client.post("/api/search/chat", json=body)
+        assert blocked.status_code == 429
+        assert "LLM 请求配额已用尽" in blocked.json()["detail"]
+        assert len(calls) == 1
+
+    def test_rest_sse_single_round_enhancement_consumes_llm_quota(
+        self, monkeypatch, fake_db
+    ):
+        from app import app as fastapi_app
+        from app.api import search as search_mod
+        from app.services.retriever import retriever
+
+        fake_db(None)
+        stream_calls = self._patch_rest_stream(monkeypatch, search_mod)
+        monkeypatch.setattr(retriever, "query_rewrite_enabled", True)
+        monkeypatch.setattr(retriever, "hyde_enabled", False)
+        monkeypatch.setattr(settings, "search_stream_rate_limit_max_requests", 100)
+        monkeypatch.setattr(settings, "llm_request_quota_max_requests", 1)
+
+        client = TestClient(fastapi_app)
+        body = {"question": "q", "use_agentic": False}
+        first = client.post("/api/search/chat/stream", json=body)
+        assert first.status_code == 200
+        second = client.post("/api/search/chat/stream", json=body)
+        assert second.status_code == 429
+        assert second.headers["content-type"].startswith("application/json")
+        assert "LLM 请求配额已用尽" in second.json()["detail"]
+        assert len(stream_calls) == 1
+
+    def test_rest_get_single_round_without_enhancement_skips_llm_quota(
+        self, monkeypatch, fake_db
+    ):
+        from app import app as fastapi_app
+        from app.api import search as search_mod
+        from app.services.retriever import retriever
+
+        fake_db(None)
+        calls = self._patch_rest_search(monkeypatch, search_mod)
+        monkeypatch.setattr(retriever, "query_rewrite_enabled", False)
+        monkeypatch.setattr(retriever, "hyde_enabled", False)
+        monkeypatch.setattr(settings, "search_rate_limit_max_requests", 100)
+        monkeypatch.setattr(settings, "llm_request_quota_max_requests", 1)
+
+        client = TestClient(fastapi_app)
+        params = {"q": "q", "use_agentic": "false"}
+        assert client.get("/api/search", params=params).status_code == 200
+        assert client.get("/api/search", params=params).status_code == 200
+        assert len(calls) == 2
+
+    def test_rest_sse_single_round_without_enhancement_skips_llm_quota(
+        self, monkeypatch, fake_db
+    ):
+        from app import app as fastapi_app
+        from app.api import search as search_mod
+        from app.services.retriever import retriever
+
+        fake_db(None)
+        stream_calls = self._patch_rest_stream(monkeypatch, search_mod)
+        monkeypatch.setattr(retriever, "query_rewrite_enabled", False)
+        monkeypatch.setattr(retriever, "hyde_enabled", False)
+        monkeypatch.setattr(settings, "search_stream_rate_limit_max_requests", 100)
+        monkeypatch.setattr(settings, "llm_request_quota_max_requests", 1)
+
+        client = TestClient(fastapi_app)
+        body = {"question": "q", "use_agentic": False}
+        assert client.post("/api/search/chat/stream", json=body).status_code == 200
+        assert client.post("/api/search/chat/stream", json=body).status_code == 200
+        assert len(stream_calls) == 2
 
 
 # ── 6. 单次请求成本上限：LLM 层与 Agent 降级不吞────────────────
