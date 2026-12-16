@@ -434,6 +434,11 @@ class TestDockerHardening:
             assert expected in lines, f".dockerignore 缺少 {expected}"
         assert "!.env.example" in lines
 
+    def test_runtime_creates_tmpdir_before_apt_install(self):
+        runtime = self.dockerfile.split("AS runtime", 1)[1]
+        assert "mkdir -p /tmp/rag-chrome" in runtime
+        assert runtime.index("mkdir -p /tmp/rag-chrome") < runtime.index("apt-get update")
+
 
 class TestCiUsesSameLock:
     def test_ci_installs_unified_lock_and_verifies_runtime_lock(self):

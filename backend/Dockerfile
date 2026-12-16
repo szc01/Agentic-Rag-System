@@ -43,7 +43,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     UPLOAD_DIR=/data/uploads \
     CHROME_PATH=/usr/bin/chromium
 
-RUN apt-get update \
+RUN mkdir -p /tmp/rag-chrome \
+    && apt-get update \
     && apt-get install -y --no-install-recommends \
        ca-certificates \
        chromium \
