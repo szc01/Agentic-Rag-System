@@ -10,6 +10,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # F33：前端行为测试使用 Node 内置 node:test，不引入 npm 依赖
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Frontend tests (node:test)
+        run: node --test backend/tests/frontend_app.test.mjs
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11.9"
