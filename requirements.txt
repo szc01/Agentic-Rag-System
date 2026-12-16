@@ -4,8 +4,8 @@
 #        --find-links https://download.pytorch.org/whl/cpu/ --generate-hashes -o requirements.txt
 # 说明：生成时使用了国内镜像加速（PyPI 清华镜像 / PyTorch CPU 阿里云镜像）；
 # 文件内 find-links 已归一化为上游地址，hash 与上游 wheel 一致。
-# R9-1：constraints-runtime.txt 将 huggingface-hub 限制在 2.0 以下、fsspec 限制在 2026.6.0 及以下，
-# 与 datasets==5.0.1 的依赖约束兼容；requirements-ci.txt 的运行期包版本与本文件逐项一致。
+# R9-1/R9-2：constraints-runtime.txt 将 huggingface-hub 限制在 2.0 以下、fsspec 限制在 2026.6.0 及以下，
+# 与 datasets==5.0.1 的依赖约束兼容；requirements-ci.txt 的运行期包版本与 sha256 hash 均与本文件逐项一致。
 --find-links https://download.pytorch.org/whl/cpu/
 
 aiofiles==25.1.0 \
@@ -2654,7 +2654,7 @@ tokenizers==0.23.3 \
     #   sentence-transformers
     #   transformers
 torch==2.14.0+cpu \
-    --hash=sha256:019463a7566401db8b1ed142026086db8fa680abda49ec41a60a8718d88e891d
+    --hash=sha256:673dbf5c9bbadfffab7a386b6dd7a0c219f1408a328b7b4e86d0ae551cdafa42
     # via
     #   -r requirements.in
     #   sentence-transformers

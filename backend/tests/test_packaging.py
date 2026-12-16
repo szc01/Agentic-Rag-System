@@ -64,9 +64,9 @@ def _specs(path: Path) -> dict[str, str]:
     return result
 
 
-def _hash_counts(path: Path) -> dict[str, int]:
-    """统计锁文件中每个包声明的 sha256 hash 数量（含多行续行）。"""
-    counts: dict[str, int] = {}
+def _hash_sets(path: Path) -> dict[str, set[str]]:
+    """解析锁文件中每个包声明的 sha256 hash 集合（含多行续行）。"""
+    hashes: dict[str, set[str]] = {}
     current: str | None = None
     for raw in path.read_text(encoding="utf-8").splitlines():
         line = raw.strip()
@@ -74,7 +74,8 @@ def _hash_counts(path: Path) -> dict[str, int]:
             continue
         if line.startswith("--hash=sha256:"):
             if current is not None:
-                counts[current] += 1
+                digest = line.split(":", 1)[1].strip().rstrip("\\").strip()
+                hashes[current].add(digest)
             continue
         if line.startswith("--"):
             continue
@@ -82,10 +83,15 @@ def _hash_counts(path: Path) -> dict[str, int]:
             match = re.match(r"^([A-Za-z0-9_.\-]+)==([^\s\\]+)", raw)
             if match:
                 current = canonicalize_name(match.group(1))
-                counts[current] = 0
+                hashes.setdefault(current, set())
             else:
                 current = None
-    return counts
+    return hashes
+
+
+def _hash_counts(path: Path) -> dict[str, int]:
+    """统计锁文件中每个包声明的 sha256 hash 数量。"""
+    return {name: len(values) for name, values in _hash_sets(path).items()}
 
 
 def _load_verify_module():
@@ -249,6 +255,24 @@ class TestCiUnifiedLock:
             )
         assert len(ci) > len(runtime), "统一锁应包含运行期之外的测试/评测依赖"
 
+    def test_ci_lock_runtime_hashes_match_runtime_lock_exactly(self):
+        runtime = _specs(REQUIREMENTS)
+        runtime_hashes = _hash_sets(REQUIREMENTS)
+        ci_hashes = _hash_sets(REQUIREMENTS_CI)
+        mismatched: dict[str, tuple[list[str], list[str]]] = {}
+        for name in sorted(runtime):
+            missing = sorted(
+                runtime_hashes.get(name, set()) - ci_hashes.get(name, set())
+            )
+            extra = sorted(ci_hashes.get(name, set()) - runtime_hashes.get(name, set()))
+            if missing or extra:
+                mismatched[name] = (missing, extra)
+        assert mismatched == {}, (
+            "运行期包在两份锁中的 sha256 集合不一致"
+            "（仅 requirements.txt, 仅 requirements-ci.txt）: "
+            f"{mismatched}"
+        )
+
     def test_ci_lock_contains_dev_direct_pins(self):
         dev = _specs(REQUIREMENTS_DEV)
         ci = _specs(REQUIREMENTS_CI)
@@ -277,14 +301,54 @@ class TestCiUnifiedLock:
 
 
 class TestVerifyLockedVersions:
-    def test_check_locks_detects_missing_and_version_drift(self):
+    def test_check_locks_detects_missing_version_and_hash_drift(self):
         module = _load_verify_module()
         runtime = {"foo": "1.0", "bar": "2.0"}
-        assert module.check_locks(runtime, {"foo": "1.0", "bar": "2.0", "dev": "9.0"}) == []
-        missing = module.check_locks(runtime, {"foo": "1.0"})
+        rh = {"foo": {"a" * 64}, "bar": {"b" * 64}}
+        ch = {"foo": {"a" * 64}, "bar": {"b" * 64}, "dev": {"d" * 64}}
+        assert (
+            module.check_locks(
+                runtime,
+                {"foo": "1.0", "bar": "2.0", "dev": "9.0"},
+                rh,
+                ch,
+            )
+            == []
+        )
+        missing = module.check_locks(
+            runtime, {"foo": "1.0"}, rh, {"foo": {"a" * 64}}
+        )
         assert len(missing) == 1 and "bar" in missing[0]
-        drift = module.check_locks(runtime, {"foo": "1.1", "bar": "2.0"})
+        drift = module.check_locks(
+            runtime, {"foo": "1.1", "bar": "2.0"}, rh, ch
+        )
         assert len(drift) == 1 and "foo" in drift[0]
+        no_runtime_hash = module.check_locks(
+            runtime,
+            {"foo": "1.0", "bar": "2.0"},
+            {"foo": set(), "bar": {"b" * 64}},
+            ch,
+        )
+        assert len(no_runtime_hash) == 1 and "缺少 sha256 hash" in no_runtime_hash[0]
+
+    def test_check_locks_detects_runtime_vs_ci_hash_mismatch(self):
+        module = _load_verify_module()
+        torch_cp310 = (
+            "019463a7566401db8b1ed142026086db8fa680abda49ec41a60a8718d88e891d"
+        )
+        torch_cp311 = (
+            "673dbf5c9bbadfffab7a386b6dd7a0c219f1408a328b7b4e86d0ae551cdafa42"
+        )
+        problems = module.check_locks(
+            {"torch": "2.14.0+cpu"},
+            {"torch": "2.14.0+cpu"},
+            {"torch": {torch_cp310}},
+            {"torch": {torch_cp311}},
+        )
+        assert len(problems) == 1
+        assert "torch" in problems[0]
+        assert torch_cp310 in problems[0]
+        assert torch_cp311 in problems[0]
 
     def test_check_installed_detects_rewritten_or_missing_runtime_packages(self):
         module = _load_verify_module()
@@ -304,6 +368,16 @@ class TestVerifyLockedVersions:
             "    --hash=sha256:def\n"
         )
         assert pins == {"foo-bar": "1.2.3"}
+
+    def test_parse_lock_hashes_extracts_per_package_sets(self):
+        module = _load_verify_module()
+        hashes = module.parse_lock_hashes(
+            "--find-links https://example.invalid/\n"
+            "Foo_Bar==1.2.3 \\\n"
+            "    --hash=sha256:abc \\\n"
+            "    --hash=sha256:def\n"
+        )
+        assert hashes == {"foo-bar": {"abc", "def"}}
 
 
 class TestDockerHardening:

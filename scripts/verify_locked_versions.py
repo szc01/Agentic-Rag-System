@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""R9-1：校验运行期锁未被改写，且 CI 统一锁与运行期锁同源。
+"""R9-1/R9-2：校验运行期锁未被改写，且 CI 统一锁与运行期锁同源（版本 + sha256 hash）。
 
 用途：
   1. 静态检查 requirements-ci.txt（CI 统一锁）包含 requirements.txt 的全部运行期包，
-     且版本逐项完全相同——保证 CI 与 Docker 的运行期包版本一致；
+     且版本逐项相同、每个包的 sha256 hash 集合完全一致——保证 CI 与 Docker 的运行期
+     包版本与平台轮子 hash 同源（防止 cp310/cp311 轮子错配）；
   2. 安装后检查当前环境（importlib.metadata）里每个运行期包的版本都等于
      requirements.txt 的锁定值——防止 dev/eval 依赖安装时降级/改写运行期锁。
 
@@ -40,17 +41,69 @@ def parse_lock_pins(text: str) -> dict[str, str]:
     return pins
 
 
-def check_locks(runtime_pins: dict[str, str], ci_pins: dict[str, str]) -> list[str]:
-    """检查统一锁覆盖全部运行期包且版本一致，返回问题列表（空列表即通过）。"""
+def parse_lock_hashes(text: str) -> dict[str, set[str]]:
+    """解析锁文件中每个包声明的 sha256 hash 集合，键为规范化包名。"""
+    hashes: dict[str, set[str]] = {}
+    current: str | None = None
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("--hash=sha256:"):
+            if current is not None:
+                digest = line.split(":", 1)[1].strip().rstrip("\\").strip()
+                hashes[current].add(digest)
+            continue
+        if line.startswith("--"):
+            continue
+        match = _PIN_PATTERN.match(raw)
+        if match:
+            current = canonicalize_name(match.group(1))
+            hashes.setdefault(current, set())
+        elif raw[:1].isspace():
+            continue
+        else:
+            current = None
+    return hashes
+
+
+def check_locks(
+    runtime_pins: dict[str, str],
+    ci_pins: dict[str, str],
+    runtime_hashes: dict[str, set[str]],
+    ci_hashes: dict[str, set[str]],
+) -> list[str]:
+    """检查统一锁覆盖全部运行期包且版本、sha256 hash 集合一致，返回问题列表。"""
     problems: list[str] = []
     for name, expected in sorted(runtime_pins.items()):
         actual = ci_pins.get(name)
         if actual is None:
             problems.append(f"requirements-ci.txt 缺少运行期包 {name}=={expected}")
-        elif actual != expected:
+            continue
+        if actual != expected:
             problems.append(
                 f"运行期包版本漂移 {name}: requirements.txt={expected} "
                 f"requirements-ci.txt={actual}"
+            )
+            continue
+        runtime_set = runtime_hashes.get(name, set())
+        ci_set = ci_hashes.get(name, set())
+        if not runtime_set:
+            problems.append(
+                f"requirements.txt 中运行期包 {name}=={expected} 缺少 sha256 hash"
+            )
+            continue
+        if not ci_set:
+            problems.append(
+                f"requirements-ci.txt 中运行期包 {name}=={expected} 缺少 sha256 hash"
+            )
+            continue
+        missing = sorted(runtime_set - ci_set)
+        extra = sorted(ci_set - runtime_set)
+        if missing or extra:
+            problems.append(
+                f"运行期包 hash 不一致 {name}: "
+                f"仅 requirements.txt={missing} 仅 requirements-ci.txt={extra}"
             )
     return problems
 
@@ -90,19 +143,27 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--ci-lock", type=Path, default=CI_LOCK)
     args = parser.parse_args(argv)
 
-    runtime_pins = parse_lock_pins(args.runtime_lock.read_text(encoding="utf-8"))
-    ci_pins = parse_lock_pins(args.ci_lock.read_text(encoding="utf-8"))
+    runtime_text = args.runtime_lock.read_text(encoding="utf-8")
+    ci_text = args.ci_lock.read_text(encoding="utf-8")
+    runtime_pins = parse_lock_pins(runtime_text)
+    ci_pins = parse_lock_pins(ci_text)
     if not runtime_pins:
         print(f"[error] {args.runtime_lock} 未解析到任何固定版本", file=sys.stderr)
         return 1
 
-    problems = check_locks(runtime_pins, ci_pins)
+    problems = check_locks(
+        runtime_pins,
+        ci_pins,
+        parse_lock_hashes(runtime_text),
+        parse_lock_hashes(ci_text),
+    )
     if problems:
         for problem in problems:
             print(f"[error] {problem}", file=sys.stderr)
         return 1
     print(
-        f"[ok] {args.ci_lock.name} 覆盖全部运行期包且版本一致：{len(runtime_pins)} 个"
+        f"[ok] {args.ci_lock.name} 覆盖全部运行期包且版本与 sha256 hash 一致："
+        f"{len(runtime_pins)} 个"
     )
 
     if not args.locks_only:

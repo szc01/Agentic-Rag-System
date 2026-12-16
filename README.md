@@ -12,7 +12,7 @@
 | 端到端 QA | 66 条：正确率 **100%**、引用校验通过率 **100%**、P50 **5.35s**、平均成本 **¥0.0166/次**（本次关闭 Reranker） |
 | 性能治理 | Reranker 超时降级使 P99 从 3.13s → **1.63s**；BM25 快照冷启动提速 **~70×**（838ms→25ms） |
 | 安全隔离 | 租户/所有者过滤覆盖文档、BM25、向量检索、反馈、报告与看板；PII 脱敏与注入检测 |
-| 测试覆盖 | **895** 个 pytest 用例（含权限隔离、PII、注入、引用伪造、任务重试、元数据过滤、MCP 端到端） |
+| 测试覆盖 | **898** 个 pytest 用例（含权限隔离、PII、注入、引用伪造、任务重试、元数据过滤、MCP 端到端） |
 | 评测体系 | **110** 条检索题 + **66** 条端到端 QA + 切分策略对比 + RAGAS + 性能基准 |
 
 ## 技术栈
@@ -31,7 +31,7 @@
 
 - **工具集成安全隔离**：MCP 端点加 ASGI 鉴权中间件（复用业务侧令牌校验），会话 ID 加调用方归属前缀实现物理隔离；核心能力以标准 MCP 工具暴露（Streamable HTTP + stdio 双通道），外部 Agent 可发现并调用。
 
-- **可量化评测体系**：自建 110 条检索题 + 66 条端到端 QA，执行四组消融、切分策略对比、RAGAS、答案正确率、引用准确率、延迟和成本评测；895 个 pytest 用例覆盖检索降级、流式事件、权限隔离、PII、注入与 MCP 工具。
+- **可量化评测体系**：自建 110 条检索题 + 66 条端到端 QA，执行四组消融、切分策略对比、RAGAS、答案正确率、引用准确率、延迟和成本评测；898 个 pytest 用例覆盖检索降级、流式事件、权限隔离、PII、注入与 MCP 工具。
 
 - **租户/所有者数据隔离**：`tenant_id + owner_id` 下推到文档 CRUD、BM25 候选、pgvector WHERE、引用回填、反馈、报告和看板；用户 B 无法搜索、删除或反馈用户 A 的文档。
 
@@ -141,7 +141,7 @@ python -m venv .venv
 # requirements.txt / requirements-ci.txt 面向 Linux x86_64 / CPython 3.11（带 hash）：
 pip install --require-hashes -r requirements.txt        # 仅运行期（Docker 使用）
 pip install --require-hashes -r requirements-ci.txt     # 运行期 + 测试/评测（本地开发/CI 使用）
-# requirements-ci.txt 与运行期锁同源，运行期包版本与 requirements.txt 逐项一致。
+# requirements-ci.txt 与运行期锁同源，运行期包版本与 sha256 hash 与 requirements.txt 逐项一致。
 # 原生 Windows 10/11 或非 3.11 环境请用 WSL/Docker，或按 requirements.in /
 # requirements-dev.txt 生成当前平台锁；不要直接把 Linux 锁文件装到 Windows。
 ```
@@ -191,7 +191,7 @@ pip install --require-hashes -r requirements-ci.txt       # 运行期 + ruff / m
 ruff check backend/app backend/tests backend/scripts      # 当前 0 error
 python -m mypy                                            # 只检查 pyproject.toml 固定范围
 pre-commit install && pre-commit run --all-files
-cd backend && python -m pytest tests/ -q                  # 895 passed
+cd backend && python -m pytest tests/ -q                  # 898 passed
 ```
 
 - **Ruff**：`target-version = "py310"`（本地 3.10，Docker/CI 3.11），启用
@@ -209,8 +209,9 @@ cd backend && python -m pytest tests/ -q                  # 895 passed
   `backend/Dockerfile` 的 `python:3.11.9-slim-bookworm` 对齐），只执行一步
   `pip install --require-hashes -r requirements-ci.txt`（运行期 + 测试/评测统一锁，
   一次解析、全部精确固定并带 sha256）。安装后先运行
-  `python scripts/verify_locked_versions.py`，逐包断言 `requirements.txt` 中的运行期
-  版本未被改写，再执行 `pip check` 与 CPU-only torch 断言，最后 ruff → mypy → pytest。
+  `python scripts/verify_locked_versions.py`，先静态比对两份锁中运行期包的版本与
+  sha256 hash 集合一致，再逐包断言已安装运行期版本未被改写，然后执行 `pip check`
+  与 CPU-only torch 断言，最后 ruff → mypy → pytest。
   仓库不提供 `.env`，测试使用假 session / 假模型，不需要外部 PostgreSQL 或 Redis。
 - 本轮只做了本地 `yaml.safe_load` 校验与同命令实跑，**未在 GitHub 上实际触发
   流水线**。
@@ -222,16 +223,18 @@ cd backend && python -m pytest tests/ -q                  # 895 passed
 - `constraints-runtime.txt`：运行期锁与评测依赖的兼容约束（`fsspec<=2026.6.0`、
   `huggingface-hub<2.0`），避免 `datasets==5.0.1` 等 dev 依赖与运行期锁冲突。
 - `requirements.txt`：面向 **CPython 3.11 / Linux x86_64** 的运行期完整传递闭包（123 包），
-  所有包精确 `==` 并带 sha256；`torch==2.14.0+cpu`，不含 `nvidia-*` / `triton`。
-  Docker 只装这一份，并用 `--require-hashes` 校验。
+  所有包精确 `==` 并带 sha256；`torch==2.14.0+cpu`（cp311 linux 轮子，hash 与统一锁一致），
+  不含 `nvidia-*` / `triton`。Docker 只装这一份，并用 `--require-hashes` 校验。
 - `requirements-ci.txt`：与运行期锁同源的 **统一锁**（163 包）= `requirements.in` +
   `requirements-dev.txt` 一次解析，全部精确 `==` 并带 sha256；其中运行期 123 个包的版本
-  与 `requirements.txt` 逐项一致，评测传递依赖（`diskcache`、`pyarrow`、`dill`、`pandas`、
-  `multiprocess`、`aiohttp`、`httpx-sse`、`langchain-classic` 等）也全部锁定。CI 只装这一份。
+  与 sha256 hash 均与 `requirements.txt` 逐项一致，评测传递依赖（`diskcache`、`pyarrow`、
+  `dill`、`pandas`、`multiprocess`、`aiohttp`、`httpx-sse`、`langchain-classic` 等）也全部锁定。
+  CI 只装这一份。
 - `requirements-dev.txt`：ruff / mypy / pytest / ragas / datasets 等开发与评测直接依赖，
   同样精确固定版本；不在运行镜像中安装。
-- `scripts/verify_locked_versions.py`：CI 安装统一锁后、`pip check` 前运行，解析两份锁并
-  按 `importlib.metadata` 逐包断言运行期版本未被改写；也支持 `--locks-only` 静态校验。
+- `scripts/verify_locked_versions.py`：CI 安装统一锁后、`pip check` 前运行，解析两份锁，
+  静态校验运行期包的版本与 sha256 hash 集合逐项一致，并按 `importlib.metadata` 逐包断言
+  运行期版本未被改写；也支持 `--locks-only` 本地静态校验。
 - `backend/Dockerfile`：`python:3.11.9-slim-bookworm` 两阶段构建。builder 装
   `build-essential` 并 `pip install --require-hashes`、`pip check`、断言
   `torch.version.cuda is None`；runtime 不保留编译器，只装 Chromium/字体/GL 运行库，
@@ -241,11 +244,11 @@ cd backend && python -m pytest tests/ -q                  # 895 passed
   `.mypy_cache`、`.ruff_cache`、日志等，避免把密钥与运行数据打进构建上下文。
 - Compose 的 `uploads`、`hf_cache` 是命名卷，首次创建会继承镜像目录属主；若改成
   bind mount，需要在宿主机 `chown -R 10001:10001` 对应目录。
-- 静态回归：`backend/tests/test_packaging.py`（24 条）检查运行期/统一锁的精度、全量 hash、
+- 静态回归：`backend/tests/test_packaging.py`（27 条）检查运行期/统一锁的精度、全量 hash、
   无 CUDA 包、dev/eval 元数据约束与运行期锁兼容（datasets / ragas / langchain-community）、
-  统一锁与运行期锁逐项一致、校验脚本行为、被移除依赖、Dockerfile 多阶段/非 root/无编译器、
-  `.dockerignore` 与 CI 同源锁。镜像构建命令：
-  `docker compose build app`（需本机 Docker daemon；R9-1 本轮仍未实际构建镜像）。
+  统一锁与运行期锁逐包版本及 sha256 hash 一致、校验脚本行为、被移除依赖、
+  Dockerfile 多阶段/非 root/无编译器、`.dockerignore` 与 CI 同源锁。镜像构建命令：
+  `docker compose build app`（需本机 Docker daemon；R9-2 本轮仍未实际构建镜像）。
 
 ---
 
@@ -623,8 +626,8 @@ Critic 摘要展示条数同样来自配置 `CRITIC_MAX_CHUNKS`（默认 20）�
 
 ```bash
 cd backend
-../.venv/Scripts/python.exe -m pytest tests/ -q                   # 895 passed
-../.venv/Scripts/python.exe -m pytest tests/ -q -m "not subprocess"  # 891 passed, 4 deselected
+../.venv/Scripts/python.exe -m pytest tests/ -q                   # 898 passed
+../.venv/Scripts/python.exe -m pytest tests/ -q -m "not subprocess"  # 894 passed, 4 deselected
 ```
 
 4 个 subprocess 用例启动真实子进程验证 stdio 协议握手、无 RuntimeWarning、客户端实际收到的错误文案。
@@ -670,7 +673,7 @@ agentic-rag-system/
 │   ├── alembic/                 # 版本化迁移
 │   ├── scripts/                 # retrieval / ragas / end-to-end / chunking / benchmark
 │   ├── static/                  # 前端 SPA
-│   ├── tests/                   # 895 pytest 用例
+│   ├── tests/                   # 898 pytest 用例
 │   └── output/                  # 评测结果
 ├── backend/Dockerfile           # 应用镜像
 ├── monitoring/                  # Prometheus / Alertmanager
