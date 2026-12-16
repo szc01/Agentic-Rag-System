@@ -27,6 +27,7 @@ from langchain_openai import ChatOpenAI
 
 from app.config import settings
 from app.metrics import LLM_FALLBACKS, LLM_REQUESTS
+from app.usage import current_usage_cost_cny
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +54,36 @@ def _record_llm_request(role: str, result: str) -> None:
 
 class LLMCircuitOpenError(RuntimeError):
     """熔断器处于打开状态：本次调用被短路，**没有**真正请求 LLM。"""
+
+
+class LLMCostLimitError(RuntimeError):
+    """单次请求累计 LLM 成本达到预算上限：本次调用被短路，未请求底层 LLM。
+
+    预算异常不是供应商故障：不计入 LLM failure 指标、不触发熔断器，
+    Agent 的宽泛降级 except 必须显式重新抛出，不能吞掉后继续调用 LLM。
+    """
+
+    def __init__(self, message: str, *, spent_cny: float, limit_cny: float) -> None:
+        super().__init__(message)
+        self.spent_cny = spent_cny
+        self.limit_cny = limit_cny
+
+
+def _enforce_cost_budget() -> None:
+    """每次真正调用 LLM 前检查当前请求累计成本；超限直接抛预算异常。"""
+    if not bool(getattr(settings, "llm_cost_limit_enabled", True)):
+        return
+    limit = float(getattr(settings, "llm_max_request_cost_cny", 0.0) or 0.0)
+    if limit <= 0:
+        return
+    spent = float(current_usage_cost_cny())
+    if spent >= limit:
+        raise LLMCostLimitError(
+            f"LLM 单次请求成本预算超限（已累计约 ¥{spent:.6f}，上限 ¥{limit:.6f}），"
+            "本次调用未发出",
+            spent_cny=spent,
+            limit_cny=limit,
+        )
 
 
 class CircuitBreaker:
@@ -193,6 +224,8 @@ async def guarded_ainvoke(
     ``asyncio.CancelledError`` 原样抛出且不记账。
     """
     breaker = breaker or llm_circuit_breaker
+    # 成本预算检查在熔断之前：预算超限不属于供应商故障，不记指标/不改变熔断状态
+    _enforce_cost_budget()
     try:
         breaker.before_call(role)
     except LLMCircuitOpenError:
@@ -224,6 +257,7 @@ async def guarded_astream(
     熔断检查发生在第一次取 chunk 之前（早于任何真实请求）。
     """
     breaker = breaker or llm_circuit_breaker
+    _enforce_cost_budget()
     try:
         breaker.before_call(role)
     except LLMCircuitOpenError:

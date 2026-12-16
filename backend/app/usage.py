@@ -51,6 +51,14 @@ class UsageTotals:
 _current_usage: ContextVar[UsageTotals | None] = ContextVar("llm_usage", default=None)
 
 
+def current_usage_cost_cny() -> float:
+    """当前请求上下文已累计的估算成本（人民币）；无跟踪上下文时为 0。"""
+    totals = _current_usage.get()
+    if totals is None:
+        return 0.0
+    return totals.estimated_cost_cny
+
+
 def record_llm_usage(response_or_chunk, model: str | None = None) -> None:
     """Record usage metadata from a LangChain message/chunk, if present."""
     totals = _current_usage.get()

@@ -39,6 +39,11 @@ class Settings(BaseSettings):
     # 成本估算单价（人民币 / 百万 token）。模型价格变化时用环境变量覆盖。
     llm_input_price_cny_per_million: float = 2.0
     llm_output_price_cny_per_million: float = 8.0
+    # F32：单次请求 LLM 成本预算（按 usage.py 的估算口径累计）。
+    # 每次 guarded_ainvoke / guarded_astream 真正调用 LLM 前检查当前请求累计成本，
+    # 达到或超过上限立即抛 LLMCostLimitError，不再发出底层调用。
+    llm_cost_limit_enabled: bool = True
+    llm_max_request_cost_cny: float = 1.0
 
     # === LLM 韧性（F09：超时 / 有限重试 / 进程内熔断）===
     # 单位：秒。planner 与 critic 用默认超时；synthesizer 生成长文给更长，
@@ -130,6 +135,23 @@ class Settings(BaseSettings):
     login_window_seconds: float = 60.0
     login_max_tracked_keys: int = 10000  # 计数器容量上限（超出按 LRU 淘汰，防内存被打满）
 
+    # === 请求限流与每用户配额（F32）===
+    # 短窗口滑动限流（REST 搜索/流式、报告生成、MCP 各工具）与每用户 LLM 请求配额。
+    # 鉴权开启时按「租户 + 用户」隔离；开发模式/匿名按 IP 回退；MCP stdio 用明确键。
+    # Redis 后端默认关闭（无 Redis 环境零依赖）；设 RATE_LIMIT_REDIS_ENABLED=true 后
+    # 复用 REDIS_URL 共享多实例计数，连接/读写失败自动回退内存并只告警一次。
+    rate_limit_enabled: bool = True
+    rate_limit_window_seconds: float = 60.0
+    rate_limit_max_tracked_keys: int = 10000
+    rate_limit_redis_enabled: bool = False
+    search_rate_limit_max_requests: int = 60      # GET /api/search 每用户短窗口上限
+    search_chat_rate_limit_max_requests: int = 60  # POST /api/search/chat
+    search_stream_rate_limit_max_requests: int = 30  # POST /api/search/chat/stream
+    report_generate_rate_limit_max_requests: int = 20  # POST /api/reports/generate
+    mcp_tool_rate_limit_max_requests: int = 60     # MCP 每个工具每用户上限
+    llm_request_quota_max_requests: int = 100      # 每用户 LLM 请求配额（默认小时窗口）
+    llm_request_quota_window_seconds: float = 3600.0
+
     # === MCP Server（工具集成标准接口）===
     mcp_enabled: bool = True  # 是否把 MCP Server 挂载到 /mcp（Streamable HTTP）
     mcp_name: str = "agentic-rag-mcp"
@@ -158,6 +180,9 @@ class Settings(BaseSettings):
     allowed_extensions: str = ".pdf,.docx,.md,.markdown,.txt,.html,.htm"
     max_ingestion_attempts: int = 3
     ingestion_retry_base_seconds: float = 1.0
+    # F32：入库重试指数退避抖动比例 r（钳制到 [0, 1]）：
+    # delay = base * 2^(attempts-1) * uniform(1-r, 1+r)；r=0 恢复固定退避。
+    ingestion_retry_jitter_ratio: float = 0.2
 
     # === 解析边界（F23）===
     # 上传体积上限拦不住「页数很多 / 解压后极大」的文档，这里在解析开始前拦：

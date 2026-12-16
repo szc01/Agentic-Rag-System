@@ -13,6 +13,7 @@ from langchain_core.messages import SystemMessage, HumanMessage
 from app.config import settings
 from app.services.agents.types import GraphState, Citation, CriticVerdict
 from app.services.llm import (
+    LLMCostLimitError,
     build_chat_model,
     guarded_ainvoke,
     guarded_astream,
@@ -223,6 +224,8 @@ class SynthesizerAgent:
             response = await guarded_ainvoke(self.llm, messages, role="synthesizer")
         except asyncio.CancelledError:
             raise
+        except LLMCostLimitError:
+            raise
         except Exception as e:
             reason = record_llm_fallback("synthesizer", e)
             logger.warning(f"Synthesizer 降级（{reason}）：{type(e).__name__}: {e}")
@@ -302,6 +305,8 @@ class SynthesizerAgent:
         try:
             response = await guarded_ainvoke(self.llm, messages, role="synthesizer")
         except asyncio.CancelledError:
+            raise
+        except LLMCostLimitError:
             raise
         except Exception as e:
             reason = record_llm_fallback("synthesizer", e)
@@ -396,6 +401,9 @@ class SynthesizerAgent:
                 except StopAsyncIteration:
                     break
                 except asyncio.CancelledError:
+                    raise
+                except LLMCostLimitError:
+                    # 首 token 前也不降级：预算超限必须把明确错误传到 SSE/调用方
                     raise
                 except Exception as e:
                     if emitted:

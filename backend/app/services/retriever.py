@@ -832,6 +832,7 @@ class HybridRetriever:
         """HyDE：生成假设回答文档并向量化；失败返回 None（回退原始 query 向量）。"""
         from app.services.query_enhance import query_enhancer
         from app.services.embedding import embedding_service
+        from app.services.llm import LLMCostLimitError
 
         try:
             hypo = await query_enhancer.hyde(query)
@@ -839,6 +840,9 @@ class HybridRetriever:
                 return None
             return await asyncio.to_thread(embedding_service.embed_query, hypo)
         except asyncio.CancelledError:
+            raise
+        except LLMCostLimitError:
+            # 成本预算超限必须向上抛，不能被 HyDE 增强降级吞掉后继续检索/调 LLM
             raise
         except Exception as e:
             # HyDE 是增强项：生成/向量化失败不能让整次检索失败

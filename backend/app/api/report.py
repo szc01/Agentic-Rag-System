@@ -11,7 +11,7 @@ from html import escape as _escape_html
 from html.parser import HTMLParser
 
 import markdown as md_lib
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request
 from fastapi.responses import Response
 from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -21,6 +21,13 @@ from app.config import settings
 from app.access import AccessScope, coerce_scope, get_access_scope
 from app.database import get_db, AsyncSessionLocal
 from app.models.report import Report
+from app.rate_limit import (
+    RateLimitExceeded,
+    enforce_llm_quota,
+    enforce_rate_limit,
+    report_generate_limiter,
+    rest_rate_limit_key,
+)
 from app.retrieval_filters import RetrievalFilters, coerce_filters
 from app.usage import track_usage
 from app.utils.time import utc_now_naive
@@ -452,6 +459,7 @@ async def _generate_report_task(
 async def generate_report(
     request: ReportGenerateRequest,
     background_tasks: BackgroundTasks,
+    http_request: Request,
     db: AsyncSession = Depends(get_db),
     scope: AccessScope = Depends(get_access_scope),
 ):
@@ -464,6 +472,14 @@ async def generate_report(
     3. Synthesizer 报告模式按「背景/现状/技术方案/案例/趋势」输出 Markdown
     4. 前端轮询 GET /reports 直到 status=ready
     """
+    # F32：报告生成同样消耗 LLM；在创建报告/进入后台任务前完成限流与配额检查
+    identity = rest_rate_limit_key(http_request, scope)
+    try:
+        enforce_rate_limit(report_generate_limiter, identity, "报告生成请求过于频繁")
+        enforce_llm_quota(identity, "报告生成")
+    except RateLimitExceeded as exc:
+        raise exc.to_http_exception() from exc
+
     report = Report(
         topic=request.topic,
         depth=request.depth,

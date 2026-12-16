@@ -32,8 +32,17 @@ from app.config import settings
 from app.database import AsyncSessionLocal
 from app.security import user_from_token
 from app.access import AccessScope
+from app.rate_limit import (
+    RateLimitExceeded,
+    enforce_llm_quota,
+    enforce_rate_limit,
+    mcp_rate_limit_key,
+    mcp_tool_limiters,
+)
 from app.retrieval_filters import RetrievalFilters, coerce_filters
+from app.services.llm import LLMCostLimitError
 from app.thread_ids import MAX_THREAD_ID_CHARS, validate_thread_id
+from app.usage import track_usage
 from app.utils.citation import as_optional_int, citation_page_num
 
 logger = logging.getLogger(__name__)
@@ -120,6 +129,28 @@ async def _caller_scope(ctx: "Context | None", db) -> AccessScope:
     )
 
 
+def _enforce_mcp_limits(
+    tool_name: str,
+    ctx: "Context | None",
+    scope: AccessScope,
+    *,
+    consume_llm_quota: bool = False,
+    operation: str = "",
+) -> None:
+    """MCP 工具入口限流/配额检查；超限必须抛 ToolError 让客户端读到等待提示。"""
+    identity = mcp_rate_limit_key(ctx, scope)
+    try:
+        enforce_rate_limit(
+            mcp_tool_limiters[tool_name],
+            identity,
+            f"MCP 工具 {tool_name} 调用过于频繁",
+        )
+        if consume_llm_quota:
+            enforce_llm_quota(identity, operation or f"MCP {tool_name}")
+    except RateLimitExceeded as exc:
+        raise ToolError(str(exc)) from exc
+
+
 def _parse_tool_filters(filters: dict | None) -> RetrievalFilters | None:
     """F29：MCP 工具 filters 入参走与 REST 同一套校验。
 
@@ -161,15 +192,19 @@ async def hybrid_search(
 
     async with AsyncSessionLocal() as db:
         scope = await _caller_scope(ctx, db)
-        query_embedding = await asyncio.to_thread(embedding_service.embed_query, query)
-        results = await retriever.hybrid_search(
-            query,
-            query_embedding,
-            db,
-            top_k=top_k,
-            access_scope=scope,
-            filters=parsed_filters,
-        )
+        _enforce_mcp_limits("hybrid_search", ctx, scope)
+        try:
+            query_embedding = await asyncio.to_thread(embedding_service.embed_query, query)
+            results = await retriever.hybrid_search(
+                query,
+                query_embedding,
+                db,
+                top_k=top_k,
+                access_scope=scope,
+                filters=parsed_filters,
+            )
+        except LLMCostLimitError as exc:
+            raise ToolError(str(exc)) from exc
 
     if not results:
         return "（未检索到相关内容）"
@@ -231,14 +266,25 @@ async def agentic_search(
 
     async with AsyncSessionLocal() as db:
         scope = await _caller_scope(ctx, db)
-        result = await run_agentic_query(
-            question,
-            db,
-            thread_id=thread_id,
-            access_scope=scope,
-            top_k=top_k,
-            filters=parsed_filters,
+        _enforce_mcp_limits(
+            "agentic_search",
+            ctx,
+            scope,
+            consume_llm_quota=True,
+            operation="MCP agentic_search",
         )
+        try:
+            with track_usage():
+                result = await run_agentic_query(
+                    question,
+                    db,
+                    thread_id=thread_id,
+                    access_scope=scope,
+                    top_k=top_k,
+                    filters=parsed_filters,
+                )
+        except LLMCostLimitError as exc:
+            raise ToolError(str(exc)) from exc
 
     answer = result.get("answer", "")
     citations = result.get("citations", [])
@@ -288,9 +334,20 @@ async def generate_report(
 
     async with AsyncSessionLocal() as db:
         scope = await _caller_scope(ctx, db)
-        result = await run_agentic_report(
-            topic, depth, db, access_scope=scope, filters=parsed_filters
+        _enforce_mcp_limits(
+            "generate_report",
+            ctx,
+            scope,
+            consume_llm_quota=True,
+            operation="MCP generate_report",
         )
+        try:
+            with track_usage():
+                result = await run_agentic_report(
+                    topic, depth, db, access_scope=scope, filters=parsed_filters
+                )
+        except LLMCostLimitError as exc:
+            raise ToolError(str(exc)) from exc
     return result.get("answer", "")
 
 
@@ -310,6 +367,7 @@ async def knowledge_base_stats(ctx: Context | None = None) -> str:
 
     async with AsyncSessionLocal() as db:
         scope = await _caller_scope(ctx, db)
+        _enforce_mcp_limits("knowledge_base_stats", ctx, scope)
         doc_count = (
             await db.execute(
                 select(func.count(Document.id)).where(*scope.conditions(Document))

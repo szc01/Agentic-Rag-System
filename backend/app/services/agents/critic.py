@@ -10,7 +10,12 @@ from langchain_core.messages import SystemMessage, HumanMessage
 from app.config import settings
 from app.services.agents.types import GraphState, CriticVerdict
 from app.services.agents.synthesizer import _normalize_confidence
-from app.services.llm import build_chat_model, guarded_ainvoke, record_llm_fallback
+from app.services.llm import (
+    LLMCostLimitError,
+    build_chat_model,
+    guarded_ainvoke,
+    record_llm_fallback,
+)
 from app.usage import record_llm_usage
 from app.security_guard import wrap_untrusted_document
 
@@ -108,6 +113,9 @@ class CriticAgent:
         try:
             response = await guarded_ainvoke(self.llm, messages, role="critic")
         except asyncio.CancelledError:
+            raise
+        except LLMCostLimitError:
+            # 成本预算超限不是供应商故障：向上抛，不能降级后继续生成/补查
             raise
         except Exception as e:
             # LLM 不可用 → 本轮不再补查，用已有片段继续生成。

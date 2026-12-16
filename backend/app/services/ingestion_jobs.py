@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import random
 
 from sqlalchemy import select
 
@@ -170,7 +171,17 @@ async def run_ingestion_job(job_id: int) -> None:
 
                 _transition_job(job, "queued")
                 await db.commit()
-                delay = settings.ingestion_retry_base_seconds * (2 ** (job.attempts - 1))
+                # F32：指数退避 + 可配置抖动（r 钳制到 [0,1]），避免多任务同时重试撞车
+                base = max(0.0, float(settings.ingestion_retry_base_seconds))
+                exponential = base * (2 ** (job.attempts - 1))
+                ratio = max(
+                    0.0,
+                    min(1.0, float(settings.ingestion_retry_jitter_ratio)),
+                )
+                if ratio > 0:
+                    delay = max(0.0, exponential * random.uniform(1 - ratio, 1 + ratio))
+                else:
+                    delay = exponential
                 await asyncio.sleep(delay)
 
 

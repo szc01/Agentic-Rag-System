@@ -36,6 +36,29 @@ def clean_login_rate_limits():
 
 
 @pytest.fixture(autouse=True)
+def clean_request_rate_limiters():
+    """F32：请求限流/每用户 LLM 配额也是进程内单例，逐用例清空避免计数累积。"""
+    from app.rate_limit import reset_rate_limiters
+
+    reset_rate_limiters()
+    yield
+    reset_rate_limiters()
+
+
+@pytest.fixture(autouse=True)
+def isolate_query_embedding_cache(monkeypatch):
+    """测试不依赖本机 Redis 里上一轮跑测残留的查询向量缓存。
+
+    ``TestQueryPrefix`` 会断言模型确实被 encode；若该查询命中上次写入 Redis 的
+    缓存向量，模型不会加载，断言会随本机是否运行 Redis 而波动。需要验证缓存的
+    用例（test_embedding_cache.py）会自行注入 fake 缓存实例。
+    """
+    from app.services import embedding_cache
+
+    monkeypatch.setattr(embedding_cache.query_embedding_cache, "_enabled", False)
+
+
+@pytest.fixture(autouse=True)
 def restore_app_state():
     """用例结束后还原 app 的全局可变状态（dependency_overrides / auth_enabled）。"""
     from app import app as fastapi_app

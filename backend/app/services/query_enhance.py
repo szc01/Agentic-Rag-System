@@ -20,7 +20,12 @@ from langchain_core.messages import SystemMessage, HumanMessage
 from langchain_openai import ChatOpenAI
 
 from app.config import settings
-from app.services.llm import build_chat_model, guarded_ainvoke, record_llm_fallback
+from app.services.llm import (
+    LLMCostLimitError,
+    build_chat_model,
+    guarded_ainvoke,
+    record_llm_fallback,
+)
 from app.usage import record_llm_usage
 
 logger = logging.getLogger(__name__)
@@ -105,6 +110,8 @@ class QueryEnhancer:
                 return out
         except asyncio.CancelledError:
             raise
+        except LLMCostLimitError:
+            raise
         except Exception as e:
             reason = record_llm_fallback("enhancer", e)
             logger.warning(f"查询改写失败（{reason}），回退原始 query: {e}")
@@ -124,6 +131,8 @@ class QueryEnhancer:
             record_llm_usage(resp, settings.llm_model)
             return (resp.content or "").strip()
         except asyncio.CancelledError:
+            raise
+        except LLMCostLimitError:
             raise
         except Exception as e:
             reason = record_llm_fallback("enhancer", e)

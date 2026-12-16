@@ -4,7 +4,7 @@ import json
 import logging
 import time
 
-from fastapi import APIRouter, Query, Depends, HTTPException
+from fastapi import APIRouter, Query, Depends, HTTPException, Request, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sse_starlette.sse import EventSourceResponse
@@ -15,6 +15,16 @@ from app.schemas.query import SearchRequest, SearchResponse, QueryFeedbackReques
 from app.retrieval_filters import RetrievalFilters, parse_filters_param
 from app.graph import run_agentic_query, run_agentic_query_stream
 from app.access import AccessScope, coerce_scope, get_access_scope
+from app.rate_limit import (
+    RateLimitExceeded,
+    enforce_llm_quota,
+    enforce_rate_limit,
+    rest_rate_limit_key,
+    search_chat_limiter,
+    search_get_limiter,
+    search_stream_limiter,
+)
+from app.services.llm import LLMCostLimitError
 from app.services.retriever import retriever
 from app.services.embedding import embedding_service
 from app.security_guard import guard_user_input, redact_pii
@@ -30,6 +40,33 @@ from app.services.evidence import has_sufficient_evidence
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
+
+
+def _enforce_search_limits(
+    http_request: Request,
+    access_scope: AccessScope,
+    limiter,
+    reason: str,
+    *,
+    consume_llm_quota: bool,
+    operation: str,
+) -> None:
+    """在进入检索/嵌入/LLM 前完成短窗口限流与（可选）LLM 配额检查。"""
+    identity = rest_rate_limit_key(http_request, access_scope)
+    try:
+        enforce_rate_limit(limiter, identity, reason)
+        if consume_llm_quota:
+            enforce_llm_quota(identity, operation)
+    except RateLimitExceeded as exc:
+        raise exc.to_http_exception() from exc
+
+
+def _cost_limit_http_exception(exc: LLMCostLimitError) -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+        detail=str(exc),
+        headers={"Retry-After": "1"},
+    )
 
 
 async def _single_round_search(
@@ -276,6 +313,7 @@ async def search(
             '{"document_ids":[1,2],"file_types":["pdf"],"metadata":{"is_table":true}}'
         ),
     ),
+    http_request: Request = None,
     db: AsyncSession = Depends(get_db),
     access_scope: AccessScope = Depends(get_access_scope),
 ):
@@ -285,14 +323,25 @@ async def search(
     except ValueError as exc:
         # 解析/校验失败必须是 422，不能让 JSON 错误冒成 500
         raise HTTPException(status_code=422, detail=f"filters 非法: {exc}") from exc
-    result = await _search_and_log(
-        q,
-        top_k,
-        use_agentic,
-        db,
-        access_scope=access_scope,
-        filters=parsed_filters,
+    _enforce_search_limits(
+        http_request,
+        access_scope,
+        search_get_limiter,
+        "搜索请求过于频繁",
+        consume_llm_quota=use_agentic,
+        operation="搜索问答",
     )
+    try:
+        result = await _search_and_log(
+            q,
+            top_k,
+            use_agentic,
+            db,
+            access_scope=access_scope,
+            filters=parsed_filters,
+        )
+    except LLMCostLimitError as exc:
+        raise _cost_limit_http_exception(exc) from exc
     return SearchResponse(
         answer=result["answer"],
         confidence_score=result["confidence_score"],
@@ -308,20 +357,32 @@ async def search(
 @router.post("/chat", response_model=SearchResponse)
 async def chat(
     request: SearchRequest,
+    http_request: Request,
     db: AsyncSession = Depends(get_db),
     access_scope: AccessScope = Depends(get_access_scope),
 ):
     """POST 方式的问答接口"""
-    result = await _search_and_log(
-        request.question,
-        request.top_k,
-        request.use_agentic,
-        db,
-        history=normalize_history(request.history),
-        thread_id=request.thread_id,
-        access_scope=access_scope,
-        filters=request.filters,
+    _enforce_search_limits(
+        http_request,
+        access_scope,
+        search_chat_limiter,
+        "对话请求过于频繁",
+        consume_llm_quota=request.use_agentic,
+        operation="搜索问答",
     )
+    try:
+        result = await _search_and_log(
+            request.question,
+            request.top_k,
+            request.use_agentic,
+            db,
+            history=normalize_history(request.history),
+            thread_id=request.thread_id,
+            access_scope=access_scope,
+            filters=request.filters,
+        )
+    except LLMCostLimitError as exc:
+        raise _cost_limit_http_exception(exc) from exc
     return SearchResponse(
         answer=result["answer"],
         confidence_score=result["confidence_score"],
@@ -473,10 +534,21 @@ async def _stream_search(
 @router.post("/chat/stream")
 async def chat_stream(
     request: SearchRequest,
+    http_request: Request,
     db: AsyncSession = Depends(get_db),
     access_scope: AccessScope = Depends(get_access_scope),
 ):
     """SSE 流式问答：先推 retrieval 进度 → 逐 token → 最后 citations / done"""
+    # SSE 限流/配额必须在创建 EventSourceResponse 之前判定，超限直接 HTTP 429，
+    # 不能先建立 200 流再在流内发 error 事件。
+    _enforce_search_limits(
+        http_request,
+        access_scope,
+        search_stream_limiter,
+        "流式对话请求过于频繁",
+        consume_llm_quota=request.use_agentic,
+        operation="流式问答",
+    )
     history = normalize_history(request.history)
 
     async def event_generator():

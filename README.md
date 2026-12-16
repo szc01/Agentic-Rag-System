@@ -12,7 +12,7 @@
 | 端到端 QA | 66 条：正确率 **100%**、引用校验通过率 **100%**、P50 **5.35s**、平均成本 **¥0.0166/次**（本次关闭 Reranker） |
 | 性能治理 | Reranker 超时降级使 P99 从 3.13s → **1.63s**；BM25 快照冷启动提速 **~70×**（838ms→25ms） |
 | 安全隔离 | 租户/所有者过滤覆盖文档、BM25、向量检索、反馈、报告与看板；PII 脱敏与注入检测 |
-| 测试覆盖 | **898** 个 pytest 用例（含权限隔离、PII、注入、引用伪造、任务重试、元数据过滤、MCP 端到端） |
+| 测试覆盖 | **925** 个 pytest 用例（含权限隔离、PII、注入、引用伪造、任务重试、元数据过滤、MCP 端到端、限流与成本预算） |
 | 评测体系 | **110** 条检索题 + **66** 条端到端 QA + 切分策略对比 + RAGAS + 性能基准 |
 
 ## 技术栈
@@ -31,7 +31,7 @@
 
 - **工具集成安全隔离**：MCP 端点加 ASGI 鉴权中间件（复用业务侧令牌校验），会话 ID 加调用方归属前缀实现物理隔离；核心能力以标准 MCP 工具暴露（Streamable HTTP + stdio 双通道），外部 Agent 可发现并调用。
 
-- **可量化评测体系**：自建 110 条检索题 + 66 条端到端 QA，执行四组消融、切分策略对比、RAGAS、答案正确率、引用准确率、延迟和成本评测；898 个 pytest 用例覆盖检索降级、流式事件、权限隔离、PII、注入与 MCP 工具。
+- **可量化评测体系**：自建 110 条检索题 + 66 条端到端 QA，执行四组消融、切分策略对比、RAGAS、答案正确率、引用准确率、延迟和成本评测；925 个 pytest 用例覆盖检索降级、流式事件、权限隔离、PII、注入、限流配额、成本预算与 MCP 工具。
 
 - **租户/所有者数据隔离**：`tenant_id + owner_id` 下推到文档 CRUD、BM25 候选、pgvector WHERE、引用回填、反馈、报告和看板；用户 B 无法搜索、删除或反馈用户 A 的文档。
 
@@ -171,6 +171,44 @@ pip install --require-hashes -r requirements-ci.txt     # 运行期 + 测试/评
 | 时间口径 | UTC naive | 所有 naive `TIMESTAMP` 列统一按 UTC 存取，写库走 `app.utils.time.utc_now_naive()`；logging / JWT 的 aware 时间不参与此约定 |
 | 看板查询参数 | hot-queries `limit`[1,100] `days`[1,365]；low-confidence `limit`[1,200]；metrics `days`[1,365] | 越界直接 422，不会把超大参数送到 SQL |
 
+#### 限流、每用户配额与请求成本预算（F32）
+
+通用滑动窗口设施在 `backend/app/rate_limit.py`，登录失败限流已迁移到同一设施；
+内存后端容量有界（LRU 淘汰），`RATE_LIMIT_REDIS_ENABLED=true` 时复用 `REDIS_URL`
+共享多实例计数；Redis 连接/读写失败只记一次 warning 并在冷却期内回退内存，
+不打印 key / 连接串。限额在调用时从 settings 动态读取。
+
+| 变量 | 默认值 | 说明 |
+|---|---|---|
+| `RATE_LIMIT_ENABLED` | `true` | 请求限流与 LLM 配额总开关 |
+| `RATE_LIMIT_WINDOW_SECONDS` | `60` | REST / MCP 短窗口时长（秒） |
+| `RATE_LIMIT_MAX_TRACKED_KEYS` | `10000` | 内存计数器键容量上限 |
+| `RATE_LIMIT_REDIS_ENABLED` | `false` | 开启后复用 `REDIS_URL` 做多实例共享计数 |
+| `SEARCH_RATE_LIMIT_MAX_REQUESTS` | `60` | `GET /api/search` 每用户短窗口上限 |
+| `SEARCH_CHAT_RATE_LIMIT_MAX_REQUESTS` | `60` | `POST /api/search/chat` 每用户短窗口上限 |
+| `SEARCH_STREAM_RATE_LIMIT_MAX_REQUESTS` | `30` | `POST /api/search/chat/stream` 每用户短窗口上限 |
+| `REPORT_GENERATE_RATE_LIMIT_MAX_REQUESTS` | `20` | `POST /api/reports/generate` 每用户短窗口上限 |
+| `MCP_TOOL_RATE_LIMIT_MAX_REQUESTS` | `60` | MCP 每个工具每用户短窗口上限（四个工具均纳入） |
+| `LLM_REQUEST_QUOTA_MAX_REQUESTS` | `100` | 每用户 LLM 请求配额；REST agentic 搜索/流式、报告生成、MCP `agentic_search`/`generate_report` 计数 |
+| `LLM_REQUEST_QUOTA_WINDOW_SECONDS` | `3600` | LLM 配额窗口（秒） |
+| `LLM_COST_LIMIT_ENABLED` | `true` | 单次请求 LLM 成本预算开关（按 `usage.py` 的 token 单价估算口径） |
+| `LLM_MAX_REQUEST_COST_CNY` | `1.0` | 单次请求累计成本上限（人民币）；达到后下一次 LLM 调用前短路 |
+| `INGESTION_RETRY_JITTER_RATIO` | `0.2` | 入库指数退避抖动比例 r（钳制 [0,1]）：`delay = base * 2^(attempts-1) * uniform(1-r, 1+r)` |
+
+- 身份键：鉴权开启按「租户 + 用户」隔离（不跨用户共享配额）；开发/匿名按客户端 IP
+  回退；MCP 匿名按请求头/客户端 IP，stdio 明确使用 `mcp:stdio` 键；键不写入日志。
+- REST 超限在进入检索/嵌入/LLM 前返回 HTTP 429 + `Retry-After`（SSE 在建立流前返回
+  HTTP 429，不会先 200 再发 error）；MCP 超限抛 `ToolError` 并在消息中提示等待秒数。
+- 成本预算在 `guarded_ainvoke` / `guarded_astream` 每次真正调用 LLM 前检查当前请求
+  累计成本，超限抛 `LLMCostLimitError`：不计 LLM 供应商失败、不打开熔断器；Planner /
+  Critic / Synthesizer / QueryEnhancer 及 HyDE 增强的宽泛降级均显式重抛，不会用伪造
+  答案冒充成功。REST 返回 429、SSE 发 `error` 事件、MCP 抛 `ToolError`、后台报告
+  `status=failed` 且 `error` 含 `LLMCostLimitError`。
+- 防复发回归：`backend/tests/test_rate_limit_cost.py` 覆盖 fake Redis 跨实例共享、
+  Redis 失败回退与单次告警、限流 429/Retry-After、SSE 429、每用户配额隔离与窗口
+  重置（注入时钟）、MCP `ToolError`、成本上限阻断后续 LLM 调用、错误查询日志与
+  重试抖动上下界；conftest 逐用例复位全部限流器。
+
 ### 3. 启动服务
 
 ```bash
@@ -191,7 +229,7 @@ pip install --require-hashes -r requirements-ci.txt       # 运行期 + ruff / m
 ruff check backend/app backend/tests backend/scripts      # 当前 0 error
 python -m mypy                                            # 只检查 pyproject.toml 固定范围
 pre-commit install && pre-commit run --all-files
-cd backend && python -m pytest tests/ -q                  # 898 passed
+cd backend && python -m pytest tests/ -q                  # 925 passed
 ```
 
 - **Ruff**：`target-version = "py310"`（本地 3.10，Docker/CI 3.11），启用
@@ -493,7 +531,8 @@ python scripts/eval_end_to_end.py --limit 66
 - 用户不存在时执行等价耗时 bcrypt 校验，抹平时序差防用户名枚举
 - 启动护栏：开启鉴权但 JWT 密钥仍是占位符或管理员口令仍为默认值时，**拒绝启动**
 - bcrypt 哈希放线程池执行（cost 12 单次约 0.2s），避免阻塞事件循环
-- 同 IP 暴力破解双维度限流（5 次/分钟 + 20 次喷洒）
+- 同 IP 暴力破解双维度限流（5 次/分钟 + 20 次喷洒；429 带 `Retry-After`，F32 起与请求限流共用内存/可选 Redis 设施）
+- F32 请求限流/每用户配额/单次请求成本预算（详见「限流、每用户配额与请求成本预算」）
 
 ### 租户与所有者隔离
 
@@ -626,8 +665,8 @@ Critic 摘要展示条数同样来自配置 `CRITIC_MAX_CHUNKS`（默认 20）�
 
 ```bash
 cd backend
-../.venv/Scripts/python.exe -m pytest tests/ -q                   # 898 passed
-../.venv/Scripts/python.exe -m pytest tests/ -q -m "not subprocess"  # 894 passed, 4 deselected
+../.venv/Scripts/python.exe -m pytest tests/ -q                   # 925 passed
+../.venv/Scripts/python.exe -m pytest tests/ -q -m "not subprocess"  # 921 passed, 4 deselected
 ```
 
 4 个 subprocess 用例启动真实子进程验证 stdio 协议握手、无 RuntimeWarning、客户端实际收到的错误文案。
@@ -664,6 +703,7 @@ agentic-rag-system/
 │   │   ├── access.py            # tenant/owner 访问范围
 │   │   ├── security_guard.py    # PII + 提示词注入防护
 │   │   ├── usage.py             # token / 人民币成本
+│   │   ├── rate_limit.py        # F32 滑动窗口限流/配额（内存 + 可选 Redis）
 │   │   ├── metrics.py           # Prometheus 指标
 │   │   ├── middleware.py        # request_id + 全请求耗时
 │   │   ├── request_context.py   # request_id contextvar
@@ -673,7 +713,7 @@ agentic-rag-system/
 │   ├── alembic/                 # 版本化迁移
 │   ├── scripts/                 # retrieval / ragas / end-to-end / chunking / benchmark
 │   ├── static/                  # 前端 SPA
-│   ├── tests/                   # 898 pytest 用例
+│   ├── tests/                   # 925 pytest 用例
 │   └── output/                  # 评测结果
 ├── backend/Dockerfile           # 应用镜像
 ├── monitoring/                  # Prometheus / Alertmanager

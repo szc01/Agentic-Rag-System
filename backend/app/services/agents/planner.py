@@ -10,7 +10,12 @@ from langchain_core.messages import SystemMessage, HumanMessage
 
 from app.config import settings
 from app.services.agents.types import SubQuery
-from app.services.llm import build_chat_model, guarded_ainvoke, record_llm_fallback
+from app.services.llm import (
+    LLMCostLimitError,
+    build_chat_model,
+    guarded_ainvoke,
+    record_llm_fallback,
+)
 from app.usage import record_llm_usage
 
 logger = logging.getLogger(__name__)
@@ -96,6 +101,9 @@ class PlannerAgent:
         try:
             response = await guarded_ainvoke(self.llm, messages, role="planner")
         except asyncio.CancelledError:
+            raise
+        except LLMCostLimitError:
+            # 成本预算超限不是供应商故障：必须向上抛，不能降级成假答案继续跑
             raise
         except Exception as e:
             # LLM 不可用（超时 / 连接错误 / 熔断打开）→ 降级为「原样查一次」，
