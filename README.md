@@ -12,7 +12,7 @@
 | 端到端 QA | 66 条：正确率 **100%**、引用校验通过率 **100%**、P50 **5.35s**、平均成本 **¥0.0166/次**（本次关闭 Reranker） |
 | 性能治理 | Reranker 超时降级使 P99 从 3.13s → **1.63s**；BM25 快照冷启动提速 **~70×**（838ms→25ms） |
 | 安全隔离 | 租户/所有者过滤覆盖文档、BM25、向量检索、反馈、报告与看板；PII 脱敏与注入检测 |
-| 测试覆盖 | **925** 个 pytest 用例（含权限隔离、PII、注入、引用伪造、任务重试、元数据过滤、MCP 端到端、限流与成本预算）+ **11** 个 Node 前端行为用例（登出/401 清理、SSE 中断重试、并发与停止生成） |
+| 测试覆盖 | **928** 个 pytest 用例（含权限隔离、PII、注入、引用伪造、任务重试、元数据过滤、MCP 端到端、限流与成本预算、集成栈静态护栏）+ **11** 个 Node 前端行为用例；另有 7 个真实 PG+pgvector 集成用例默认跳过（显式开启后运行） |
 | 评测体系 | **110** 条检索题 + **66** 条端到端 QA + 切分策略对比 + RAGAS + 性能基准 |
 
 ## 技术栈
@@ -31,7 +31,7 @@
 
 - **工具集成安全隔离**：MCP 端点加 ASGI 鉴权中间件（复用业务侧令牌校验），会话 ID 加调用方归属前缀实现物理隔离；核心能力以标准 MCP 工具暴露（Streamable HTTP + stdio 双通道），外部 Agent 可发现并调用。
 
-- **可量化评测体系**：自建 110 条检索题 + 66 条端到端 QA，执行四组消融、切分策略对比、RAGAS、答案正确率、引用准确率、延迟和成本评测；925 个 pytest 用例覆盖检索降级、流式事件、权限隔离、PII、注入、限流配额、成本预算与 MCP 工具，另有 11 个 Node 内置 `node:test` 用例加载真实前端脚本验证登出清理、SSE 中断重试与停止生成。
+- **可量化评测体系**：自建 110 条检索题 + 66 条端到端 QA，执行四组消融、切分策略对比、RAGAS、答案正确率、引用准确率、延迟和成本评测；928 个默认 pytest 用例覆盖检索降级、流式事件、权限隔离、PII、注入、限流配额、成本预算、MCP 工具与集成测试栈护栏（另有 7 个真实 PG+pgvector 集成用例默认跳过），并有 11 个 Node 内置 `node:test` 用例加载真实前端脚本验证登出清理、SSE 中断重试与停止生成。
 
 - **租户/所有者数据隔离**：`tenant_id + owner_id` 下推到文档 CRUD、BM25 候选、pgvector WHERE、引用回填、反馈、报告和看板；用户 B 无法搜索、删除或反馈用户 A 的文档。
 
@@ -229,7 +229,7 @@ pip install --require-hashes -r requirements-ci.txt       # 运行期 + ruff / m
 ruff check backend/app backend/tests backend/scripts      # 当前 0 error
 python -m mypy                                            # 只检查 pyproject.toml 固定范围
 pre-commit install && pre-commit run --all-files
-cd backend && python -m pytest tests/ -q                  # 925 passed
+cd backend && python -m pytest tests/ -q                  # 928 passed, 7 skipped
 node --test backend/tests/frontend_app.test.mjs          # 11 passed（Node 22+ 内置 test runner，无 npm 依赖）
 ```
 
@@ -253,7 +253,7 @@ node --test backend/tests/frontend_app.test.mjs          # 11 passed（Node 22+ 
   与 CPU-only torch 断言，最后 ruff → mypy → pytest。CI 另用
   `actions/setup-node@v4` 固定 Node 22，并执行
   `node --test backend/tests/frontend_app.test.mjs`（11 个前端行为用例，不引入 npm 依赖）。
-  仓库不提供 `.env`，测试使用假 session / 假模型，不需要外部 PostgreSQL 或 Redis。
+  仓库不提供 `.env`，默认 pytest 不需要外部 PostgreSQL 或 Redis；7 个真实 PG+pgvector 集成用例默认跳过。
 - 本轮只做了本地 `yaml.safe_load` 校验与同命令实跑，**未在 GitHub 上实际触发
   流水线**。
 
@@ -668,12 +668,37 @@ Critic 摘要展示条数同样来自配置 `CRITIC_MAX_CHUNKS`（默认 20）�
 
 ```bash
 cd backend
-../.venv/Scripts/python.exe -m pytest tests/ -q                   # 925 passed
-../.venv/Scripts/python.exe -m pytest tests/ -q -m "not subprocess"  # 921 passed, 4 deselected
+../.venv/Scripts/python.exe -m pytest tests/ -q                   # 928 passed, 7 skipped
+../.venv/Scripts/python.exe -m pytest tests/ -q -m "not subprocess"  # 924 passed, 4 deselected, 7 skipped
 node --test tests/frontend_app.test.mjs                           # 11 passed
 ```
 
 4 个 subprocess 用例启动真实子进程验证 stdio 协议握手、无 RuntimeWarning、客户端实际收到的错误文案。
+
+#### F34 真实 PostgreSQL + pgvector 集成测试（默认跳过）
+
+`docker-compose.integration.yml` 提供与应用主栈隔离的测试栈（独立容器名、网络、卷与端口：
+Postgres `55432:5432`，Redis `56379:6379`），不会覆盖主 compose 的数据卷或端口。
+`backend/tests/test_pg_integration.py` 共 7 个用例，默认带 `integration` marker 跳过且不连库；
+库名必须以 `_test` 结尾，避免误对非测试库建表/清理。
+
+```bash
+# 1) 启动测试栈并等待健康检查
+docker compose -f docker-compose.integration.yml up -d --wait
+# 2) 显式开启并只跑集成用例（bash 语法；PowerShell 用 $env:RUN_PG_INTEGRATION="1" 等）
+cd backend
+RUN_PG_INTEGRATION=1 \
+PG_INTEGRATION_URL=postgresql+asyncpg://rag_test:rag_test@localhost:55432/rag_test \
+python -m pytest tests/test_pg_integration.py -q
+# 3) 停止并清理测试卷
+docker compose -f docker-compose.integration.yml down -v
+```
+
+覆盖：pgvector 扩展与 HNSW 索引定义、`_vector_search` 余弦排序与 document_ids 过滤、
+file_types/metadata 过滤与缺失属性 fail-closed、tenant/owner 隔离与 `AccessScope`+过滤 AND、
+`enable_seqscan=off` 下 EXPLAIN 命中 HNSW 索引、`hybrid_search` 真实路径与 BM25 JSONB 快照往返、
+多个独立 `AsyncSession` 并发检索/写入/删除且不跨租户。默认全量测试额外运行 3 条静态护栏
+（`test_pg_integration_guard.py`：测试库后缀校验、compose 与主栈隔离、marker/跳过原因与默认未启用）。
 
 F33 前端测试使用 Node 内置 `node:test` / `node:assert`，在 `vm` 中加载真实
 `backend/static/js/md.js` 与 `app.js`，mock DOM / storage / fetch / ReadableStream：
@@ -731,12 +756,13 @@ agentic-rag-system/
 │   ├── alembic/                 # 版本化迁移
 │   ├── scripts/                 # retrieval / ragas / end-to-end / chunking / benchmark
 │   ├── static/                  # 前端 SPA
-│   ├── tests/                   # 925 pytest 用例 + Node 前端行为用例
+│   ├── tests/                   # 928 默认 pytest 用例（另 7 个 PG 集成用例默认跳过）+ Node 前端行为用例
 │   └── output/                  # 评测结果
 ├── backend/Dockerfile           # 应用镜像
 ├── monitoring/                  # Prometheus / Alertmanager
 ├── learning/                    # 小白学习主线 + 面试拷问 + 原文归档
 ├── docker-compose.yml           # 应用 + 数据库 + 监控完整栈
+├── docker-compose.integration.yml # F34 隔离的真实 PG(pgvector)/Redis 集成测试栈
 ├── requirements.txt             # 运行期锁（Docker）
 ├── requirements-ci.txt          # 运行期 + 测试/评测统一锁（CI）
 ├── requirements-dev.txt         # 开发/评测直接依赖
