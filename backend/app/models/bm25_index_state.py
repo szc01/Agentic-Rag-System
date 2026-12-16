@@ -8,7 +8,7 @@
 
 存储格式（JSONB，单条记录）：
   {
-    "version": 1,                                # 模式版本，便于不兼容迁移
+    "version": 3,                                # 模式版本（v3 起含过滤属性）
     "saved_at": "2026-09-02T21:40:00+08:00",     # 落盘时间
     "chunk_count": 402,                           # 总分片数
     "total_tokens": 61234,                        # 所有 chunk token 总数（用于 avgdl）
@@ -17,7 +17,11 @@
       ...
     },
     "doc_lengths": {"1": 234, "2": 156, ...},     # chunk_id -> token 数
-    "chunk_ids": [1, 2, 3, ...]                  # 所有已索引 chunk_id（一致性校验用）
+    "chunk_ids": [1, 2, 3, ...],                 # 所有已索引 chunk_id（一致性校验用）
+    "chunk_attributes": {                         # v3：检索过滤属性
+      "1": {"document_id": 10, "file_type": "pdf",
+            "metadata": {"is_table": false, "page_num": 3}}
+    }
   }
 
 trade-off：

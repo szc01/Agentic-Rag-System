@@ -16,14 +16,22 @@ class User(Base):
     username: Mapped[str] = mapped_column(
         String(64), unique=True, nullable=False, index=True, comment="登录名"
     )
+    tenant_id: Mapped[str] = mapped_column(
+        String(64), default="default", server_default="default", index=True,
+        comment="租户 ID",
+    )
     password_hash: Mapped[str] = mapped_column(
         String(128), nullable=False, comment="bcrypt 哈希（hash_password 生成）"
     )
     # 默认最低权限角色：忘记显式传 role 的建用户代码不能静默产出管理员
     # server_default 让裸 SQL INSERT 也拿到 analyst（create_all 不会给既有表加默认值，
     # 由 ensure_schema 里的 ALTER ... SET DEFAULT 补齐）
+    # 角色语义：superadmin = 平台级（可操作全租户运维接口 bm25_*）；
+    #           admin = 租户级（仅本租户数据 + 本租户入库任务恢复）；
+    #           analyst = 仅本人数据，运维接口一律 403。
     role: Mapped[str] = mapped_column(
-        String(20), default="analyst", server_default="analyst", comment="角色: admin / analyst"
+        String(20), default="analyst", server_default="analyst",
+        comment="角色: superadmin / admin / analyst",
     )
     is_active: Mapped[bool] = mapped_column(
         Boolean, default=True, server_default="true",

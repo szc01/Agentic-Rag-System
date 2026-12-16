@@ -81,7 +81,9 @@ class TestFeedbackEndpoint:
         db = MagicMock()
         db.commit = AsyncMock()
         log = QueryLog(question="什么是 RAG")
-        db.get = AsyncMock(return_value=log)
+        result = MagicMock()
+        result.scalar_one_or_none.return_value = log
+        db.execute = AsyncMock(return_value=result)
 
         resp = await submit_feedback(
             QueryFeedbackRequest(query_log_id=1, feedback="helpful"), db
@@ -97,7 +99,9 @@ class TestFeedbackEndpoint:
         from fastapi import HTTPException
 
         db = MagicMock()
-        db.get = AsyncMock(return_value=None)
+        result = MagicMock()
+        result.scalar_one_or_none.return_value = None
+        db.execute = AsyncMock(return_value=result)
 
         with pytest.raises(HTTPException) as exc:
             await submit_feedback(

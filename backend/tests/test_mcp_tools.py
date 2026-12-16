@@ -111,7 +111,9 @@ class _FakeRetriever:
         self.results = results if results is not None else []
         self.calls = []
 
-    async def hybrid_search(self, query, query_embedding, db, top_k=5):
+    async def hybrid_search(
+        self, query, query_embedding, db, top_k=5, access_scope=None, filters=None
+    ):
         self.calls.append({"query": query, "top_k": top_k, "embedding_len": len(query_embedding)})
         return self.results
 
@@ -178,8 +180,13 @@ class TestToolHappyPaths:
     async def test_agentic_search_includes_confidence_trace_and_citations(self, monkeypatch):
         captured = {}
 
-        async def fake_run_agentic_query(question, db, thread_id=None):
-            captured.update(question=question, thread_id=thread_id)
+        async def fake_run_agentic_query(
+            question, db, thread_id=None, access_scope=None, top_k=5, filters=None
+        ):
+            captured.update(
+                question=question, thread_id=thread_id,
+                access_scope=access_scope, top_k=top_k,
+            )
             return {
                 "answer": "营收同比增长 12%。[1]",
                 "citations": [
@@ -194,7 +201,7 @@ class TestToolHappyPaths:
         _patch_session(monkeypatch)
 
         result = await mcp.call_tool(
-            "agentic_search", {"question": "营收如何", "thread_id": "t-123"}
+            "agentic_search", {"question": "营收如何", "thread_id": "t-123", "top_k": 3}
         )
 
         assert result.is_error is False
@@ -203,11 +210,17 @@ class TestToolHappyPaths:
         assert "（置信度 0.87，迭代 2 轮，检索 5 个分片）" in text
         assert "[1] 《年度报告》 - 1.2 营收" in text
         assert "[2] 《技术白皮书》" in text
-        # 无 HTTP 请求上下文（进程内 call_tool）时主体退化为 anonymous，前缀仍会加上
-        assert captured == {"question": "营收如何", "thread_id": "anonymous:t-123"}
+        # F01：MCP 只做校验与透传，会话命名空间统一在 graph 层拼接
+        assert captured["question"] == "营收如何"
+        assert captured["thread_id"] == "t-123"
+        assert captured["access_scope"] is not None, "access_scope 必须在调用 graph 前解析出来"
+        # F12：top_k 必须透传到 graph
+        assert captured["top_k"] == 3
 
     async def test_agentic_search_without_citations_omits_citation_block(self, monkeypatch):
-        async def fake_run_agentic_query(question, db, thread_id=None):
+        async def fake_run_agentic_query(
+            question, db, thread_id=None, access_scope=None, top_k=5, filters=None
+        ):
             return {"answer": "抱歉，知识库中没有相关信息。", "citations": [],
                     "trace": {}, "confidence_score": 0.0}
 
@@ -222,7 +235,7 @@ class TestToolHappyPaths:
     async def test_generate_report_returns_markdown_body(self, monkeypatch):
         captured = {}
 
-        async def fake_run_agentic_report(topic, depth, db):
+        async def fake_run_agentic_report(topic, depth, db, access_scope=None, filters=None):
             captured.update(topic=topic, depth=depth)
             return {"answer": "# 调研报告\n\n## 摘要\n..."}
 
@@ -237,7 +250,7 @@ class TestToolHappyPaths:
     async def test_generate_report_clamps_depth(self, monkeypatch, requested, expected):
         captured = {}
 
-        async def fake_run_agentic_report(topic, depth, db):
+        async def fake_run_agentic_report(topic, depth, db, access_scope=None, filters=None):
             captured["depth"] = depth
             return {"answer": "x"}
 
@@ -284,9 +297,11 @@ class TestInputValidationIsAnticipatedFailure:
 
     async def test_length_limits_match_documented_values(self):
         """上限值本身也要被测到（改小会让正常用例误伤，改大等于放开注入面）。"""
+        from app.thread_ids import MAX_THREAD_ID_CHARS
+
         assert ms._MAX_QUERY_CHARS == 2000
         assert ms._MAX_TOPIC_CHARS == 500
-        assert ms._MAX_THREAD_ID_CHARS == 128
+        assert MAX_THREAD_ID_CHARS == 128
 
     async def test_query_at_exact_limit_is_accepted(self, monkeypatch):
         """边界：恰好等于上限应当放行（长度判断是 > 而非 >=）。"""
@@ -317,7 +332,7 @@ class _StubRequestContext:
 
 
 class _StubCtx:
-    """`_caller_principal` 的最小鸭子类型：它只用到 ctx.headers 这一个能力。"""
+    """`_caller_user` 的最小鸭子类型：它只用到 ctx.headers 这一个能力。"""
 
     def __init__(self, headers):
         self.headers = headers
@@ -344,7 +359,9 @@ class TestContextParameterNotExposed:
         tool = next(t for t in tools if t.name == "agentic_search")
         props = set(tool.input_schema.get("properties", {}))
         assert "ctx" not in props, f"ctx 泄漏进参数表：{sorted(props)}"
-        assert props == {"question", "thread_id"}
+        # F12：top_k 是新增的可选参数，ctx 仍绝不能出现在 schema 里
+        # F29：filters 是新增的可选元数据过滤参数
+        assert props == {"question", "thread_id", "top_k", "filters"}
 
     async def test_other_tools_have_no_ctx_leak(self):
         tools = await mcp.list_tools()
@@ -352,48 +369,86 @@ class TestContextParameterNotExposed:
             assert "ctx" not in tool.input_schema.get("properties", {}), tool.name
 
 
-class TestCallerPrincipalResolution:
-    """`_caller_principal` 的各种退化路径：宁可为匿名，也不能放行到别人会话。"""
+class TestCallerIdentityResolution:
+    """`_caller_user` / `_caller_scope` 的退化路径：宁可为 None / 抛 ToolError，也不放行到别人数据。
 
-    async def test_no_context_is_anonymous(self):
-        assert await ms._caller_principal(None, None) == "anonymous"
+    F01 之后会话命名空间下沉到 graph 层，MCP 不再自己拼前缀；但「谁在调用」这条
+    安全链路必须原样保留 —— 它是 access_scope 的唯一来源，数据隔离全靠它。
+    """
 
-    async def test_missing_headers_is_anonymous(self):
-        assert await ms._caller_principal(_StubCtx({}), None) == "anonymous"
+    async def test_no_context_is_none(self):
+        assert await ms._caller_user(None, None) is None
 
-    async def test_stdio_transport_is_anonymous(self):
+    async def test_missing_headers_is_none(self):
+        assert await ms._caller_user(_StubCtx({}), None) is None
+
+    async def test_stdio_transport_is_none(self):
         """stdio 下 ctx.headers 抛 ValueError，必须被吞掉而不是让工具崩成 500。"""
-        assert await ms._caller_principal(_RaisingHeadersContext(), None) == "anonymous"
+        assert await ms._caller_user(_RaisingHeadersContext(), None) is None
 
-    async def test_non_bearer_authorization_is_anonymous(self):
+    async def test_non_bearer_authorization_is_none(self):
         ctx = _StubCtx({"authorization": "Basic YWJjOmRlZg=="})
-        assert await ms._caller_principal(ctx, None) == "anonymous"
+        assert await ms._caller_user(ctx, None) is None
 
-    async def test_valid_token_resolves_username(self, monkeypatch):
+    async def test_valid_token_resolves_user(self, monkeypatch):
         async def fake_user_from_token(token, db):
             assert token == "good-token"
-            return make_user(username="alice")
+            return make_user(username="alice", user_id=1)
 
         monkeypatch.setattr(ms, "user_from_token", fake_user_from_token)
-        assert await ms._caller_principal(_StubCtx({"authorization": "Bearer good-token"}), None) == "alice"
+        user = await ms._caller_user(_StubCtx({"authorization": "Bearer good-token"}), None)
+        assert user is not None
+        assert user.username == "alice"
 
-    async def test_rejected_token_falls_back_to_anonymous(self, monkeypatch):
+    async def test_rejected_token_falls_back_to_none(self, monkeypatch):
         from fastapi import HTTPException
 
         async def fake_user_from_token(token, db):
             raise HTTPException(status_code=401, detail="用户不存在或已停用")
 
         monkeypatch.setattr(ms, "user_from_token", fake_user_from_token)
-        assert await ms._caller_principal(_StubCtx({"authorization": "Bearer revoked"}), None) == "anonymous"
+        assert await ms._caller_user(_StubCtx({"authorization": "Bearer revoked"}), None) is None
 
     async def test_header_lookup_is_case_insensitive(self, monkeypatch):
         """不同传输给的大小写不一致（Starlette 小写 / 某些客户端首字母大写）。"""
 
         async def fake_user_from_token(token, db):
-            return make_user(username="bob")
+            return make_user(username="bob", user_id=2)
 
         monkeypatch.setattr(ms, "user_from_token", fake_user_from_token)
-        assert await ms._caller_principal(_StubCtx({"Authorization": "Bearer t"}), None) == "bob"
+        user = await ms._caller_user(_StubCtx({"Authorization": "Bearer t"}), None)
+        assert user is not None
+        assert user.username == "bob"
+
+    async def test_auth_disabled_scope_is_demo_admin(self, monkeypatch):
+        monkeypatch.setattr(ms.settings, "auth_enabled", False)
+        scope = await ms._caller_scope(None, None)
+        assert scope.demo_mode is True
+        assert scope.tenant_id == "default"
+
+    async def test_auth_enabled_without_identity_is_tool_error(self, monkeypatch):
+        """auth 开 + 认不出调用方：必须拒（fail-closed），不能退化成默认租户管理员。"""
+        monkeypatch.setattr(ms.settings, "auth_enabled", True)
+        with pytest.raises(ToolError):
+            await ms._caller_scope(None, None)
+
+    @pytest.mark.parametrize(
+        "role, expected_admin",
+        [("analyst", False), ("admin", True), ("superadmin", True)],
+    )
+    async def test_scope_admin_flag_covers_both_admin_roles(
+        self, monkeypatch, role, expected_admin
+    ):
+        """F02：租户管理员与平台超管都能读本租户全量数据（超管不因此绕过租户隔离）。"""
+        monkeypatch.setattr(ms.settings, "auth_enabled", True)
+
+        async def fake_user_from_token(token, db):
+            return make_user(username="u", role=role, user_id=1, tenant_id="tenant-a")
+
+        monkeypatch.setattr(ms, "user_from_token", fake_user_from_token)
+        scope = await ms._caller_scope(_StubCtx({"authorization": "Bearer t"}), None)
+        assert scope.is_admin is expected_admin
+        assert scope.tenant_id == "tenant-a"
 
 
 class _UserResult:
@@ -429,15 +484,15 @@ class _UserSession:
         return None
 
 
-class TestThreadIdOwnership:
-    """跨用户会话隔离：不同主体用同一个 thread_id 也必须落到不同 thread key。
+class TestThreadIdPassthrough:
+    """F01：MCP 不再自己拼归属前缀，只做格式校验，把**原始** thread_id 交给 graph。
 
-    改造前 thread_id 是客户端随意指定的字符串，直接当 LangGraph checkpointer 的
-    thread key，任何已认证调用方猜到别人的 id 就能读到对方对话历史。
-    现在统一加「已校验用户名」前缀，跨用户访问从「需要额外检查」变成「无法寻址」。
+    「不同用户落到不同 checkpointer key」由 graph 级用例证明
+    （tests/test_checkpointer.py::TestThreadNamespaceIsolation）；这里守住两件事：
+    MCP 传下去的是原始 id（前缀只在一处拼接），且解析出的 owner 确实随调用方变化。
 
     走**真实 HTTP + 真实挂载点**（/mcp/），因为要验证的正是
-    「HTTP 请求头 → Context.headers → 归属前缀」这条只有 HTTP 传输才存在的链路。
+    「HTTP 请求头 → Context.headers → access_scope」这条只有 HTTP 传输才存在的链路。
     """
 
     @staticmethod
@@ -474,56 +529,73 @@ class TestThreadIdOwnership:
                        "arguments": {"question": "营收如何", "thread_id": thread_id}},
         }, headers=headers)
         assert resp.status_code == 200, resp.text
-        return TestThreadIdOwnership._parse_sse_json(resp.text)
+        return TestThreadIdPassthrough._parse_sse_json(resp.text)
 
-    def test_same_thread_id_from_different_users_lands_on_different_keys(
+    def test_raw_thread_id_and_caller_scope_reach_the_graph(
         self, monkeypatch, fresh_app
     ):
         from fastapi.testclient import TestClient
 
         from app.security import create_access_token
 
-        seen: list[str] = []
+        seen: list[dict] = []
 
-        async def fake_run_agentic_query(question, db, thread_id=None):
-            seen.append(thread_id)
+        async def fake_run_agentic_query(
+            question, db, thread_id=None, access_scope=None, top_k=5, filters=None
+        ):
+            seen.append({
+                "thread_id": thread_id,
+                "owner_id": getattr(access_scope, "owner_id", None),
+                "tenant_id": getattr(access_scope, "tenant_id", None),
+            })
             return {"answer": "ok", "citations": [], "trace": {}, "confidence_score": 1.0}
 
         monkeypatch.setattr("app.graph.run_agentic_query", fake_run_agentic_query)
 
         with TestClient(fresh_app, base_url="http://127.0.0.1:8000") as client:
+            # 进 lifespan 之后再开鉴权：fresh_app 的 lifespan 在 auth 开启时会做
+            # 启动护栏 + 种子管理员（要连真库），那不是本用例要验证的东西。
+            monkeypatch.setattr(ms.settings, "auth_enabled", True)
+
             # alice 用 thread_id="shared" 提问
             monkeypatch.setattr(ms, "AsyncSessionLocal",
-                                lambda: _UserSession(make_user(username="alice")))
+                                lambda: _UserSession(make_user(username="alice", user_id=1)))
             token_a = create_access_token("alice", "analyst", token_version=0)
             result_a = self._call_agentic_search(client, token_a, "shared")
             assert result_a["result"]["isError"] is False
 
             # bob 用同一个 thread_id="shared" 提问
             monkeypatch.setattr(ms, "AsyncSessionLocal",
-                                lambda: _UserSession(make_user(username="bob")))
+                                lambda: _UserSession(make_user(username="bob", user_id=2)))
             token_b = create_access_token("bob", "analyst", token_version=0)
             result_b = self._call_agentic_search(client, token_b, "shared")
             assert result_b["result"]["isError"] is False
 
-        assert seen == ["alice:shared", "bob:shared"], (
-            "同一个 thread_id 必须按调用方隔离，实际落到：" + repr(seen)
+        assert [c["thread_id"] for c in seen] == ["shared", "shared"], (
+            "MCP 必须传原始 thread_id（前缀由 graph 统一拼接），实际：" + repr(seen)
+        )
+        assert [c["owner_id"] for c in seen] == [1, 2], (
+            "调用方身份必须解析成不同 owner_id，实际：" + repr(seen)
         )
 
-    async def test_thread_id_is_namespaced_for_resolved_principal(self, monkeypatch):
-        """进程内也能验证前缀拼接：用 stub ctx 让主体解析到具体用户名。"""
+    async def test_raw_thread_id_passed_through_with_resolved_scope(self, monkeypatch):
+        """进程内路径：用 stub ctx 让主体解析到具体用户，验证透传 + scope 归属。"""
 
         async def fake_user_from_token(token, db):
-            return make_user(username="carol")
+            return make_user(username="carol", user_id=9, tenant_id="tenant-c")
 
         captured = {}
 
-        async def fake_run_agentic_query(question, db, thread_id=None):
+        async def fake_run_agentic_query(
+            question, db, thread_id=None, access_scope=None, top_k=5, filters=None
+        ):
             captured["thread_id"] = thread_id
+            captured["scope"] = access_scope
             return {"answer": "ok", "citations": [], "trace": {}, "confidence_score": 1.0}
 
         monkeypatch.setattr(ms, "user_from_token", fake_user_from_token)
         monkeypatch.setattr("app.graph.run_agentic_query", fake_run_agentic_query)
+        monkeypatch.setattr(ms.settings, "auth_enabled", True)
         _patch_session(monkeypatch)
 
         real_ctx = Context(
@@ -533,13 +605,17 @@ class TestThreadIdOwnership:
         await mcp.call_tool(
             "agentic_search", {"question": "q", "thread_id": "t-9"}, context=real_ctx
         )
-        assert captured["thread_id"] == "carol:t-9"
+        assert captured["thread_id"] == "t-9"
+        assert captured["scope"].owner_id == 9
+        assert captured["scope"].tenant_id == "tenant-c"
 
     async def test_omitting_thread_id_stays_stateless(self, monkeypatch):
         """不传 thread_id 时不应凭空造出一个会话 key（保持单轮无状态语义）。"""
         captured = {}
 
-        async def fake_run_agentic_query(question, db, thread_id=None):
+        async def fake_run_agentic_query(
+            question, db, thread_id=None, access_scope=None, top_k=5, filters=None
+        ):
             captured["thread_id"] = thread_id
             return {"answer": "ok", "citations": [], "trace": {}, "confidence_score": 1.0}
 
@@ -548,6 +624,13 @@ class TestThreadIdOwnership:
 
         await mcp.call_tool("agentic_search", {"question": "q"})
         assert captured["thread_id"] is None
+
+    @pytest.mark.parametrize("bad", ["a:b", "tenant:u1:t", "with space", "x" * 129])
+    async def test_illegal_thread_id_is_rejected_as_tool_error(self, bad):
+        """F01：非法 thread_id（含命名空间分隔符 `:`）必须被拒，且消息能到模型手里。"""
+        with pytest.raises(ToolError) as excinfo:
+            await mcp.call_tool("agentic_search", {"question": "q", "thread_id": bad})
+        assert "thread_id" in str(excinfo.value)
 
 
 class TestMCPTransportSecurity:

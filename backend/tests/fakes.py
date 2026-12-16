@@ -16,6 +16,10 @@ class FakeResult:
     def scalar_one_or_none(self):
         return self._one
 
+    def scalar_one(self):
+        """count(*) 这类聚合查询走 scalar_one；替身统一回落到标量（缺省 0）。"""
+        return self._one if self._one is not None else 0
+
     def scalar(self):
         return 0
 
@@ -54,10 +58,17 @@ def fake_db_override(user=None):
 
 
 def make_user(username="alice", role="analyst", is_active=True, password_hash="x",
-              token_version=0):
-    """构造未落库的 User（列默认值只在 INSERT 时生效，所以要显式给 is_active）。"""
+              token_version=0, user_id=None, tenant_id="default"):
+    """构造未落库的 User。
+
+    列默认值只在 INSERT 时由数据库填充，未落库对象不会自动带出来，所以
+    id / tenant_id / is_active 都要显式给：`AccessScope` 由 owner_id 派生会话
+    命名空间与数据边界，owner_id 为 None 会退化到 anonymous，跨用户用例将失去意义。
+    """
     return User(
+        id=user_id,
         username=username,
+        tenant_id=tenant_id,
         password_hash=password_hash,
         role=role,
         is_active=is_active,

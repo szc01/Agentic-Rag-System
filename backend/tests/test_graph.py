@@ -66,7 +66,12 @@ class TestAgenticGraph:
 
     @pytest.mark.asyncio
     async def test_graph_caps_iterations_at_max(self):
-        """Critic 一直不充分时，最多 3 轮自循环后强制去 Synthesizer"""
+        """Critic 一直不充分时，最多 3 轮自循环后由**编排层**强制去 Synthesizer。
+
+        F11：建议查询做了去重，所以假 Critic 每轮必须给出**唯一的新查询**
+        （按 state["iterations"] 生成），否则第二轮起就无查询可追加、
+        循环会提前自然结束——那样这条用例就不再验证"上限"了。
+        """
         from app.graph import build_graph
         from app.services.agents import planner as p, retrieval as r
         from app.services.agents import critic as c, synthesizer as s
@@ -83,7 +88,7 @@ class TestAgenticGraph:
                 "critic_verdict": CriticVerdict(
                     sufficient=False,
                     confidence=0.4,
-                    suggested_queries=["继续补充查询"],
+                    suggested_queries=[f"继续补充查询-{state.get('iterations', 0)}"],
                     reasoning="永远不充分",
                 )
             }
@@ -103,6 +108,8 @@ class TestAgenticGraph:
 
         assert final["iterations"] == 3  # 达到上限强制终止
         assert final["answer"] == "有限信息下的答案"
+        # 强制终止由编排层写入，Critic 自己不改写
+        assert "强制终止" in final["critic_verdict"].reasoning
 
 
 if __name__ == "__main__":

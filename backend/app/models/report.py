@@ -11,6 +11,10 @@ class Report(Base):
     __tablename__ = "reports"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    tenant_id: Mapped[str] = mapped_column(
+        String(64), default="default", server_default="default", index=True
+    )
+    owner_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
     topic: Mapped[str] = mapped_column(Text, nullable=False, comment="调研主题")
     status: Mapped[str] = mapped_column(
         String(20),

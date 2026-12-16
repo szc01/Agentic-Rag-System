@@ -16,8 +16,6 @@ from fastapi import HTTPException
 from fastapi.security import HTTPAuthorizationCredentials
 
 from app import settings
-from app.api.auth import reset_login_rate_limits
-from app.models.user import User
 from app.security import (
     create_access_token,
     decode_token,
@@ -241,7 +239,7 @@ class TestEnsureAdminUser:
         db.add.assert_called_once()
         seeded = db.add.call_args[0][0]
         assert seeded.username == "admin"
-        assert seeded.role == "admin"
+        assert seeded.role == settings.admin_role
         assert verify_password("admin123", seeded.password_hash)
         db.commit.assert_awaited_once()
 
@@ -428,7 +426,12 @@ class TestProtectedRoutesWiring:
             token = create_access_token("alice", "analyst")
             resp = client.get("/api/auth/me", headers={"Authorization": f"Bearer {token}"})
             assert resp.status_code == 200
-            assert resp.json() == {"username": "alice", "role": "analyst", "is_active": True}
+            assert resp.json() == {
+                "username": "alice",
+                "tenant_id": "default",
+                "role": "analyst",
+                "is_active": True,
+            }
         finally:
             fastapi_app.dependency_overrides.pop(get_db, None)
 
@@ -577,3 +580,328 @@ class _FakeSessionCtx:
 
     async def __aexit__(self, *exc):
         return False
+
+
+# ── F02：管理员租户边界 ───────────────────────────────────
+
+
+class TestEnsureAdminUserRole:
+    """种子管理员的角色由 ADMIN_ROLE 决定，且升级单向、不降级。"""
+
+    class _OneResult:
+        def __init__(self, user):
+            self._user = user
+
+        def scalar_one_or_none(self):
+            return self._user
+
+    def _db(self, user):
+        db = AsyncMock()
+        db.execute = AsyncMock(return_value=self._OneResult(user))
+        db.add = MagicMock()
+        return db
+
+    @pytest.mark.asyncio
+    async def test_existing_admin_is_upgraded_to_superadmin(self, monkeypatch):
+        monkeypatch.setattr(settings, "admin_role", "superadmin")
+        user = make_user(username="admin", role="admin")
+        db = self._db(user)
+
+        await ensure_admin_user(db)
+
+        assert user.role == "superadmin"
+        db.add.assert_not_called()  # 只升级，不重建
+        db.commit.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_existing_analyst_is_upgraded_to_superadmin(self, monkeypatch):
+        monkeypatch.setattr(settings, "admin_role", "superadmin")
+        user = make_user(username="admin", role="analyst")
+        db = self._db(user)
+
+        await ensure_admin_user(db)
+
+        assert user.role == "superadmin"
+        db.commit.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_existing_superadmin_is_not_committed_again(self, monkeypatch):
+        monkeypatch.setattr(settings, "admin_role", "superadmin")
+        user = make_user(username="admin", role="superadmin")
+        db = self._db(user)
+
+        await ensure_admin_user(db)
+
+        assert user.role == "superadmin"
+        db.commit.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_configured_admin_never_downgrades_existing_superadmin(self, monkeypatch):
+        """把 ADMIN_ROLE 配成 admin 时，已存在的超管不能被自动降级（否则会锁死运维接口）。"""
+        monkeypatch.setattr(settings, "admin_role", "admin")
+        user = make_user(username="admin", role="superadmin")
+        db = self._db(user)
+
+        await ensure_admin_user(db)
+
+        assert user.role == "superadmin"
+        db.commit.assert_not_awaited()
+
+
+class TestAdminRoleMatrix:
+    """角色矩阵：bm25 运维接口只对平台超管开放（租户管理员也是 403）。"""
+
+    @pytest.fixture(autouse=True)
+    def _auth(self, monkeypatch):
+        _enable_auth(monkeypatch)
+
+    def _client(self):
+        from fastapi.testclient import TestClient
+
+        from app import app as fastapi_app
+
+        return TestClient(fastapi_app)
+
+    def _headers(self, role, username="who"):
+        return {"Authorization": f"Bearer {create_access_token(username, role)}"}
+
+    def test_analyst_cannot_reach_bm25(self, fake_db):
+        fake_db(make_user(username="bob", role="analyst"))
+        resp = self._client().get("/api/admin/bm25_status", headers=self._headers("analyst", "bob"))
+        assert resp.status_code == 403
+
+    @pytest.mark.parametrize("method, path", [
+        ("get", "/api/admin/bm25_status"),
+        ("post", "/api/admin/bm25_rebuild"),
+    ])
+    def test_tenant_admin_cannot_touch_platform_bm25(self, fake_db, method, path):
+        fake_db(make_user(username="ta", role="admin", tenant_id="tenant-a"))
+        resp = getattr(self._client(), method)(path, headers=self._headers("admin", "ta"))
+        assert resp.status_code == 403, f"租户管理员不应能调用平台级 {path}"
+        assert resp.json()["detail"] == "需要平台超级管理员权限"
+
+    def _bm25_db(self, user):
+        """按 SQL 形态分派的会话替身：users 查询回当前用户，其余查询回空/0。
+
+        不能用通用的 FakeSession：它把同一个 `one` 返回给所有查询，`bm25_status`
+        会把 User 当成 BM25IndexState 行去读 `saved_at`。
+        """
+        from app import app as fastapi_app
+        from app.database import get_db
+
+        class _Result:
+            def __init__(self, one=None, count=0):
+                self._one, self._count = one, count
+
+            def scalar_one_or_none(self):
+                return self._one
+
+            def scalar_one(self):
+                return self._count
+
+            def scalar(self):
+                return self._count
+
+            def scalars(self):
+                return self
+
+            def all(self):
+                return []
+
+        class _Session:
+            async def execute(self, stmt):
+                sql = str(stmt).lower()
+                if "users" in sql:
+                    return _Result(one=user)
+                if "bm25_index_state" in sql:
+                    return _Result(one=None)
+                return _Result(count=0)
+
+            async def commit(self):
+                return None
+
+            async def close(self):
+                return None
+
+        async def _override():
+            yield _Session()
+
+        fastapi_app.dependency_overrides[get_db] = _override
+
+    def test_superadmin_can_inspect_bm25(self, monkeypatch):
+        from app.api import admin as admin_mod
+
+        user = make_user(username="root", role="superadmin")
+        self._bm25_db(user)
+
+        async def fake_load_snapshot(_db):
+            return None
+
+        monkeypatch.setattr(admin_mod, "load_snapshot", fake_load_snapshot)
+        resp = self._client().get(
+            "/api/admin/bm25_status", headers=self._headers("superadmin", "root")
+        )
+        assert resp.status_code == 200, resp.text
+        assert "pg_snapshot" in resp.json()
+
+    def test_bm25_open_when_auth_disabled(self, monkeypatch):
+        from app.api import admin as admin_mod
+
+        monkeypatch.setattr(settings, "auth_enabled", False)
+        self._bm25_db(None)
+
+        async def fake_load_snapshot(_db):
+            return None
+
+        monkeypatch.setattr(admin_mod, "load_snapshot", fake_load_snapshot)
+        resp = self._client().get("/api/admin/bm25_status")
+        assert resp.status_code == 200, resp.text
+
+
+class _RowsResult:
+    def __init__(self, rows):
+        self._rows = rows
+
+    def scalars(self):
+        return self
+
+    def all(self):
+        return self._rows
+
+
+class _RecordingSession:
+    """记录 execute 收到的语句，用于断言租户过滤真的拼进了 SQL。"""
+
+    def __init__(self, rows=None, documents=None):
+        self.statements: list = []
+        self._rows = rows or []
+        self.commits = 0
+        # F15：僵尸任务收敛时会 db.get(Document, ...) 修文档状态
+        self.documents = documents or {}
+        self.gets: list = []
+
+    async def execute(self, stmt):
+        self.statements.append(stmt)
+        return _RowsResult(self._rows)
+
+    async def get(self, _model, pk):
+        self.gets.append(pk)
+        return self.documents.get(pk)
+
+    async def commit(self):
+        self.commits += 1
+
+
+def _compiled(stmt) -> tuple[str, dict]:
+    from sqlalchemy.dialects import postgresql
+
+    compiled = stmt.compile(dialect=postgresql.dialect())
+    return str(compiled), dict(compiled.params)
+
+
+class TestRecoverIngestionJobsTenantBoundary:
+    """F02：恢复入库任务必须按租户过滤；租户管理员无法恢复其他租户的任务。"""
+
+    @staticmethod
+    def _job(job_id=7):
+        return SimpleNamespace(id=job_id, status="running", attempts=0, max_attempts=3)
+
+    @pytest.fixture(autouse=True)
+    def _noop_job(self, monkeypatch):
+        """BackgroundTasks 只入队不执行，但把执行体换成 no-op 以免真连库。"""
+        from app.api import admin as admin_mod
+
+        async def noop(_job_id):
+            return None
+
+        monkeypatch.setattr(admin_mod, "run_ingestion_job", noop)
+
+    @pytest.mark.asyncio
+    async def test_tenant_admin_statement_is_filtered_to_own_tenant(self, monkeypatch):
+        from fastapi import BackgroundTasks
+
+        from app.api import admin as admin_mod
+
+        monkeypatch.setattr(settings, "auth_enabled", True)
+        job = self._job()
+        db = _RecordingSession([job])
+        user = make_user(username="ta", role="admin", user_id=1, tenant_id="tenant-a")
+
+        result = await admin_mod.recover_ingestion_jobs(BackgroundTasks(), None, db, user)
+
+        sql, params = _compiled(db.statements[0])
+        assert "JOIN documents" in sql or "join documents" in sql
+        assert "documents.tenant_id" in sql, f"缺少租户过滤：{sql}"
+        assert "tenant-a" in [str(v) for v in params.values()]
+        assert result == {"recovered": 1, "job_ids": [job.id]}
+        assert job.status == "queued"
+        assert db.commits == 1
+
+    @pytest.mark.asyncio
+    async def test_tenant_admin_cannot_recover_other_tenant(self, monkeypatch):
+        from fastapi import BackgroundTasks
+
+        from app.api import admin as admin_mod
+
+        monkeypatch.setattr(settings, "auth_enabled", True)
+        user = make_user(username="ta", role="admin", user_id=1, tenant_id="tenant-a")
+        db = _RecordingSession()
+
+        with pytest.raises(HTTPException) as exc:
+            await admin_mod.recover_ingestion_jobs(BackgroundTasks(), "tenant-b", db, user)
+        assert exc.value.status_code == 403
+        assert db.statements == []  # 拦在建查询之前
+
+    @pytest.mark.asyncio
+    async def test_superadmin_can_filter_by_tenant(self, monkeypatch):
+        from fastapi import BackgroundTasks
+
+        from app.api import admin as admin_mod
+
+        monkeypatch.setattr(settings, "auth_enabled", True)
+        user = make_user(username="root", role="superadmin", user_id=9, tenant_id="default")
+        db = _RecordingSession()
+
+        await admin_mod.recover_ingestion_jobs(BackgroundTasks(), "tenant-b", db, user)
+
+        sql, params = _compiled(db.statements[0])
+        assert "documents.tenant_id" in sql
+        assert "tenant-b" in [str(v) for v in params.values()]
+
+    @pytest.mark.asyncio
+    async def test_auth_disabled_recovers_across_all_tenants(self, monkeypatch):
+        from fastapi import BackgroundTasks
+
+        from app.api import admin as admin_mod
+
+        monkeypatch.setattr(settings, "auth_enabled", False)
+        db = _RecordingSession()
+
+        await admin_mod.recover_ingestion_jobs(BackgroundTasks(), None, db, None)
+
+        sql, _ = _compiled(db.statements[0])
+        assert "documents.tenant_id" not in sql, f"演示模式不应被租户过滤：{sql}"
+
+    @pytest.mark.asyncio
+    async def test_zombie_job_is_failed_instead_of_recovered(self, monkeypatch):
+        """F15：尝试次数耗尽的僵尸任务此前被 `attempts < max_attempts` 静默跳过、
+        永远卡在 running；现在必须收敛为 failed 且不出现在 job_ids 里。"""
+        from fastapi import BackgroundTasks
+
+        from app.api import admin as admin_mod
+
+        monkeypatch.setattr(settings, "auth_enabled", False)
+        zombie = SimpleNamespace(
+            id=8, status="running", attempts=3, max_attempts=3, document_id=42, error=None
+        )
+        document = SimpleNamespace(id=42, status="parsing")
+        db = _RecordingSession([zombie], documents={42: document})
+
+        result = await admin_mod.recover_ingestion_jobs(BackgroundTasks(), None, db, None)
+
+        assert result == {"recovered": 0, "job_ids": []}
+        assert zombie.status == "failed"
+        assert "最大重试次数" in zombie.error
+        assert document.status == "error"
+        assert db.gets == [42]
+        assert db.commits == 1

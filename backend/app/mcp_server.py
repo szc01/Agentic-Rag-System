@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import sys
 
 from fastapi import HTTPException
 from mcp.server.mcpserver import Context, MCPServer
@@ -30,13 +31,25 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from app.config import settings
 from app.database import AsyncSessionLocal
 from app.security import user_from_token
+from app.access import AccessScope
+from app.rate_limit import (
+    RateLimitExceeded,
+    enforce_llm_quota,
+    enforce_rate_limit,
+    mcp_rate_limit_key,
+    mcp_tool_limiters,
+)
+from app.retrieval_filters import RetrievalFilters, coerce_filters
+from app.services.llm import LLMCostLimitError
+from app.thread_ids import MAX_THREAD_ID_CHARS, validate_thread_id
+from app.usage import track_usage
+from app.utils.citation import as_optional_int, citation_page_num
 
 logger = logging.getLogger(__name__)
 
 # 工具入参长度上限（与 REST 层对齐，防止单次调用注入超长文本拖垮 LLM / 检索）
 _MAX_QUERY_CHARS = 2000
 _MAX_TOPIC_CHARS = 500
-_MAX_THREAD_ID_CHARS = 128
 
 # 为什么入参校验抛 ToolError 而不是 ValueError（实测结论，别改回去）：
 #   mcp SDK 把工具异常分成两类——
@@ -65,15 +78,11 @@ mcp = MCPServer(
 )
 
 
-# 匿名主体标识：auth_enabled=False（本地演示）、stdio 传输（无 HTTP 头）、
-# 或拿不到可校验令牌时使用。会话命名空间退化为单用户，与改造前行为一致。
-_ANONYMOUS_PRINCIPAL = "anonymous"
-
-# thread_id 命名空间分隔符（写进 LangGraph checkpointer 的 thread key）
-_PRINCIPAL_SEP = ":"
+# 会话命名空间（租户 + 用户 + 原始 thread_id）统一在 app/thread_ids.py 与 graph 层，
+# 本模块只负责：校验入参格式 → 解析 access_scope → 透传原始 thread_id。
 
 
-async def _caller_principal(ctx: "Context | None", db) -> str:
+async def _caller_user(ctx: "Context | None", db):
     """解析出**经过校验**的调用方用户名，用于给会话命名空间加归属前缀。
 
     为什么敢用请求头做身份：SDK 在 `Context.headers` 的 docstring 里明确警告
@@ -87,22 +96,71 @@ async def _caller_principal(ctx: "Context | None", db) -> str:
     「Context is not available outside of a request」），同样退回匿名。
     """
     if ctx is None:
-        return _ANONYMOUS_PRINCIPAL
+        return None
     try:
         headers = ctx.headers
     except ValueError:
-        return _ANONYMOUS_PRINCIPAL
+        return None
     if not headers:
-        return _ANONYMOUS_PRINCIPAL
+        return None
 
     auth = headers.get("authorization") or headers.get("Authorization") or ""
     if not auth.lower().startswith("bearer "):
-        return _ANONYMOUS_PRINCIPAL
+        return None
     try:
         user = await user_from_token(auth[7:].strip(), db)
     except HTTPException:
-        return _ANONYMOUS_PRINCIPAL
-    return user.username
+        return None
+    return user
+
+
+async def _caller_scope(ctx: "Context | None", db) -> AccessScope:
+    if not settings.auth_enabled:
+        return AccessScope()
+    user = await _caller_user(ctx, db)
+    if user is None:
+        raise ToolError("无法确认调用方身份，拒绝访问知识库")
+    return AccessScope(
+        tenant_id=user.tenant_id or "default",
+        owner_id=user.id,
+        # 平台超管与租户管理员都读本租户全量数据；超管身份不在这里绕过租户隔离
+        is_admin=user.role in ("admin", "superadmin"),
+        demo_mode=False,
+    )
+
+
+def _enforce_mcp_limits(
+    tool_name: str,
+    ctx: "Context | None",
+    scope: AccessScope,
+    *,
+    consume_llm_quota: bool = False,
+    operation: str = "",
+) -> None:
+    """MCP 工具入口限流/配额检查；超限必须抛 ToolError 让客户端读到等待提示。"""
+    identity = mcp_rate_limit_key(ctx, scope)
+    try:
+        enforce_rate_limit(
+            mcp_tool_limiters[tool_name],
+            identity,
+            f"MCP 工具 {tool_name} 调用过于频繁",
+        )
+        if consume_llm_quota:
+            enforce_llm_quota(identity, operation or f"MCP {tool_name}")
+    except RateLimitExceeded as exc:
+        raise ToolError(str(exc)) from exc
+
+
+def _parse_tool_filters(filters: dict | None) -> RetrievalFilters | None:
+    """F29：MCP 工具 filters 入参走与 REST 同一套校验。
+
+    非法输入必须抛 ``ToolError``（SDK 只把 ToolError 的消息原样传给客户端；
+    ValueError 会被当成 crash，模型只看到 "Error executing tool ..."）。
+    """
+    try:
+        return coerce_filters(filters)
+    except ValueError as exc:
+        raise ToolError(f"filters 非法: {exc}") from exc
 
 
 # ── 工具 1：单轮混合检索 ──────────────────────────────────
@@ -115,18 +173,47 @@ async def _caller_principal(ctx: "Context | None", db) -> str:
         "返回 Top-K 相关分片及其来源文档。适合获取原始检索证据、调试检索质量。"
     ),
 )
-async def hybrid_search(query: str, top_k: int = 5) -> str:
-    """混合检索工具：query 为检索语句，top_k 为返回条数（1-20）。"""
+async def hybrid_search(
+    query: str,
+    top_k: int = 5,
+    filters: dict | None = None,
+    ctx: Context | None = None,
+) -> str:
+    """混合检索工具：query 为检索语句，top_k 为返回条数（1-20），
+    filters 为可选元数据过滤（document_ids / file_types / metadata）。
+    """
     from app.services.embedding import embedding_service
-    from app.services.retriever import retriever
+    from app.services.retriever import enhancement_uses_llm, retriever
 
     if len(query) > _MAX_QUERY_CHARS:
         raise ToolError(f"query 过长（>{_MAX_QUERY_CHARS} 字符），请精简后重试")
     top_k = max(1, min(int(top_k), 20))
+    parsed_filters = _parse_tool_filters(filters)
 
     async with AsyncSessionLocal() as db:
-        query_embedding = await asyncio.to_thread(embedding_service.embed_query, query)
-        results = await retriever.hybrid_search(query, query_embedding, db, top_k=top_k)
+        scope = await _caller_scope(ctx, db)
+        # R10-1：hybrid_search 默认 enhance="auto"，查询改写/HyDE 任一启用时会调用 LLM，
+        # 必须同步消费配额；检索调用必须包在 track_usage() 内，否则成本预算永远累计为 0。
+        _enforce_mcp_limits(
+            "hybrid_search",
+            ctx,
+            scope,
+            consume_llm_quota=enhancement_uses_llm(retriever),
+            operation="MCP hybrid_search",
+        )
+        try:
+            query_embedding = await asyncio.to_thread(embedding_service.embed_query, query)
+            with track_usage():
+                results = await retriever.hybrid_search(
+                    query,
+                    query_embedding,
+                    db,
+                    top_k=top_k,
+                    access_scope=scope,
+                    filters=parsed_filters,
+                )
+        except LLMCostLimitError as exc:
+            raise ToolError(str(exc)) from exc
 
     if not results:
         return "（未检索到相关内容）"
@@ -135,6 +222,10 @@ async def hybrid_search(query: str, top_k: int = 5) -> str:
     for i, r in enumerate(results, 1):
         section = r.metadata.get("section", "") if r.metadata else ""
         title_part = f"《{r.document_title}》" + (f" - {section}" if section else "")
+        # F20：有页码时补“第 N 页”，无页码保持原格式
+        page = citation_page_num(r.metadata)
+        if page is not None:
+            title_part += f" · 第{page}页"
         lines.append(f"[{i}] {title_part}  (score={r.final_score:.4f})\n{(r.content or '')[:300]}")
     return "\n\n".join(lines)
 
@@ -147,38 +238,62 @@ async def hybrid_search(query: str, top_k: int = 5) -> str:
     description=(
         "用 Planner→Retrieval→Critic→Synthesizer 四智能体编排回答自然语言问题："
         "自动拆解子查询、信息不足时 Critic 自动补查、最终生成带 [n] 引用的答案与置信度。"
+        "top_k 控制每个子查询的检索条数（1-20，缺省 5）。"
         "适合复杂、需要多角度信息的问题。"
     ),
 )
 async def agentic_search(
     question: str,
     thread_id: str | None = None,
+    top_k: int = 5,
+    filters: dict | None = None,
     ctx: Context | None = None,
 ) -> str:
-    """Agentic 问答工具：question 为自然语言问题，thread_id 可选（传入可跨轮恢复会话）。
+    """Agentic 问答工具：question 为自然语言问题，thread_id 可选（传入可跨轮恢复会话），
+    top_k 为每个子查询的检索条数（1-20，缺省 5），
+    filters 为可选元数据过滤（document_ids / file_types / metadata）。
 
-    thread_id 会被加上调用方归属前缀再交给 LangGraph checkpointer（详见函数内注释）。
+    thread_id 只做格式校验后**原样**传给 graph；「租户 + 用户」命名空间由
+    app/thread_ids.py 在 checkpointer 写入处统一拼接（REST 走的是同一套规则）。
     ctx 由 MCP SDK 自动注入，**不会**出现在工具的输入参数表里（客户端看不到它）。
     """
     from app.graph import run_agentic_query
 
     if len(question) > _MAX_QUERY_CHARS:
         raise ToolError(f"question 过长（>{_MAX_QUERY_CHARS} 字符），请精简后重试")
-    if thread_id is not None and len(thread_id) > _MAX_THREAD_ID_CHARS:
-        raise ToolError(f"thread_id 过长（>{_MAX_THREAD_ID_CHARS} 字符）")
+    if thread_id is not None and len(thread_id) > MAX_THREAD_ID_CHARS:
+        raise ToolError(f"thread_id 过长（>{MAX_THREAD_ID_CHARS} 字符）")
+    if thread_id is not None:
+        try:
+            validate_thread_id(thread_id)
+        except ValueError as exc:
+            # 必须是 ToolError：ValueError 会被 SDK 当成 crash，提示传不到模型手里
+            raise ToolError(str(exc)) from exc
+    # F12：与 hybrid_search 同一套钳制口径（1-20）
+    top_k = max(1, min(int(top_k), 20))
+    parsed_filters = _parse_tool_filters(filters)
 
     async with AsyncSessionLocal() as db:
-        # 会话归属隔离：thread_id 原本是客户端随意指定的字符串，直接当作
-        # checkpointer 的 thread key 时，任何已认证调用方只要猜到/复用别人的
-        # thread_id，就能读到对方的对话历史（LangGraph 会用同一 key 恢复 state）。
-        # 这里统一加「已校验的调用方用户名」前缀，使不同主体的会话物理上落在
-        # 不同 thread key 上，跨用户访问不再是「需要额外检查」而是「无法寻址」。
-        effective_thread_id = thread_id
-        if thread_id is not None:
-            principal = await _caller_principal(ctx, db)
-            effective_thread_id = f"{principal}{_PRINCIPAL_SEP}{thread_id}"
-
-        result = await run_agentic_query(question, db, thread_id=effective_thread_id)
+        scope = await _caller_scope(ctx, db)
+        _enforce_mcp_limits(
+            "agentic_search",
+            ctx,
+            scope,
+            consume_llm_quota=True,
+            operation="MCP agentic_search",
+        )
+        try:
+            with track_usage():
+                result = await run_agentic_query(
+                    question,
+                    db,
+                    thread_id=thread_id,
+                    access_scope=scope,
+                    top_k=top_k,
+                    filters=parsed_filters,
+                )
+        except LLMCostLimitError as exc:
+            raise ToolError(str(exc)) from exc
 
     answer = result.get("answer", "")
     citations = result.get("citations", [])
@@ -194,6 +309,10 @@ async def agentic_search(
         for i, c in enumerate(citations, 1):
             section = c.get("section", "")
             title_part = f"《{c['document_title']}》" + (f" - {section}" if section else "")
+            # F20：引用来源带页码；没有页码时输出与旧版一致
+            page = as_optional_int(c.get("page_num"))
+            if page is not None:
+                title_part += f" · 第{page}页"
             lines.append(f"[{i}] {title_part}")
     return "\n".join(lines)
 
@@ -208,16 +327,36 @@ async def agentic_search(
         "（含摘要、多角度分析、带引用的结论）。depth 控制检索深度（1-5）。"
     ),
 )
-async def generate_report(topic: str, depth: int = 3) -> str:
-    """调研报告工具：topic 为主题，depth 为检索深度（1-5）。"""
+async def generate_report(
+    topic: str,
+    depth: int = 3,
+    filters: dict | None = None,
+    ctx: Context | None = None,
+) -> str:
+    """调研报告工具：topic 为主题，depth 为检索深度（1-5），filters 为可选元数据过滤。"""
     from app.graph import run_agentic_report
 
     if len(topic) > _MAX_TOPIC_CHARS:
         raise ToolError(f"topic 过长（>{_MAX_TOPIC_CHARS} 字符），请精简后重试")
     depth = max(1, min(int(depth), 5))
+    parsed_filters = _parse_tool_filters(filters)
 
     async with AsyncSessionLocal() as db:
-        result = await run_agentic_report(topic, depth, db)
+        scope = await _caller_scope(ctx, db)
+        _enforce_mcp_limits(
+            "generate_report",
+            ctx,
+            scope,
+            consume_llm_quota=True,
+            operation="MCP generate_report",
+        )
+        try:
+            with track_usage():
+                result = await run_agentic_report(
+                    topic, depth, db, access_scope=scope, filters=parsed_filters
+                )
+        except LLMCostLimitError as exc:
+            raise ToolError(str(exc)) from exc
     return result.get("answer", "")
 
 
@@ -228,7 +367,7 @@ async def generate_report(topic: str, depth: int = 3) -> str:
     title="知识库统计",
     description="返回知识库概览：文档数、分片数。用于了解当前可检索的数据范围。",
 )
-async def knowledge_base_stats() -> str:
+async def knowledge_base_stats(ctx: Context | None = None) -> str:
     """知识库统计工具：无需参数。"""
     from sqlalchemy import func, select
 
@@ -236,8 +375,18 @@ async def knowledge_base_stats() -> str:
     from app.models.document import Document
 
     async with AsyncSessionLocal() as db:
-        doc_count = (await db.execute(select(func.count(Document.id)))).scalar_one()
-        chunk_count = (await db.execute(select(func.count(Chunk.id)))).scalar_one()
+        scope = await _caller_scope(ctx, db)
+        _enforce_mcp_limits("knowledge_base_stats", ctx, scope)
+        doc_count = (
+            await db.execute(
+                select(func.count(Document.id)).where(*scope.conditions(Document))
+            )
+        ).scalar_one()
+        chunk_count = (
+            await db.execute(
+                select(func.count(Chunk.id)).where(*scope.conditions(Chunk))
+            )
+        ).scalar_one()
     return f"文档数: {doc_count}\n分片数: {chunk_count}"
 
 
@@ -340,6 +489,10 @@ def get_mcp_app():
 
 if __name__ == "__main__":
     # stdio 模式：本地 MCP 客户端（Claude Desktop 等）直接执行本模块即可接入
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+        stream=sys.stderr,
+    )
     logger.info("MCP Server（stdio 模式）启动: %s v%s", settings.mcp_name, settings.mcp_version)
     asyncio.run(mcp.run_stdio_async())

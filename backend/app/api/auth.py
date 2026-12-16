@@ -6,8 +6,7 @@
   POST /api/auth/change-password  修改当前用户密码（校验旧密码）
 """
 import asyncio
-import time
-from collections import OrderedDict, deque
+import math
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, Field
@@ -17,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import settings
 from app.database import get_db
 from app.models.user import User
+from app.rate_limit import SlidingWindowLimiter
 from app.security import (
     create_access_token,
     get_current_user,
@@ -51,92 +51,39 @@ class TokenResponse(BaseModel):
 class UserOut(BaseModel):
     """当前用户信息"""
     username: str
+    tenant_id: str
     role: str
     is_active: bool
 
 
-# ── 登录失败限流（内存滑动窗口，容量有界）──────────────────
+# ── 登录失败限流（通用滑动窗口设施；支持可选 Redis 多实例共享）──
 # 两个维度同时计数，缺一不可：
 #   • user 维度（IP+用户名）：拦住针对单账号的口令爆破；
 #   • ip   维度（仅 IP）    ：拦住换用户名的密码喷洒——只按 IP+用户名分键时，
 #     攻击者用同一 IP 对 N 个账号各试 4 次即可完全绕过限流。
-# 单机方案：重启即清零；多实例部署应换 Redis 计数。
-
-
-class SlidingWindowLimiter:
-    """失败次数滑动窗口计数器（OrderedDict 实现，容量有上界）。
-
-    容量保护是必要的：键里含用户名，若不设上限，攻击者用 `victim0001…` 无限
-    刷不同用户名就能让字典无限增长（每个键都要占内存），形成内存耗尽 DoS。
-    """
-
-    def __init__(self, max_failures: int, window_s: float, max_keys: int) -> None:
-        self._max_failures = max(1, int(max_failures))
-        self._window_s = float(window_s)
-        self._max_keys = max(1, int(max_keys))
-        self._data: "OrderedDict[str, deque[float]]" = OrderedDict()
-
-    def __len__(self) -> int:
-        return len(self._data)
-
-    def _window(self, key: str, now: float) -> deque[float] | None:
-        """取出未过期窗口；窗口清空则连同键一起删掉（这是内存回收的主路径）。"""
-        dq = self._data.get(key)
-        if dq is None:
-            return None
-        while dq and now - dq[0] > self._window_s:
-            dq.popleft()
-        if not dq:
-            del self._data[key]
-            return None
-        return dq
-
-    def is_blocked(self, key: str) -> bool:
-        dq = self._window(key, time.monotonic())
-        if dq is None:
-            return False
-        self._data.move_to_end(key)
-        return len(dq) >= self._max_failures
-
-    def record_failure(self, key: str) -> None:
-        now = time.monotonic()
-        dq = self._window(key, now)
-        if dq is None:
-            dq = deque()
-            self._data[key] = dq
-        dq.append(now)
-        self._data.move_to_end(key)
-        self._evict(now)
-
-    def clear(self, key: str) -> None:
-        self._data.pop(key, None)
-
-    def _evict(self, now: float) -> None:
-        """超容量时：先清过期窗口，仍超则按 LRU 淘汰最早的键。"""
-        if len(self._data) <= self._max_keys:
-            return
-        for k in list(self._data):
-            self._window(k, now)
-        while len(self._data) > self._max_keys:
-            self._data.popitem(last=False)
-
+# F32：实现迁移到 app/rate_limit.py 的通用 SlidingWindowLimiter（内存 + 可选 Redis，
+# Redis 失败自动回退内存）。这里保留 SlidingWindowLimiter 导入以兼容既有测试/调用。
 
 _LOGIN_FAILURES = SlidingWindowLimiter(
-    max_failures=settings.login_max_failures,
-    window_s=settings.login_window_seconds,
-    max_keys=settings.login_max_tracked_keys,
+    max_events_provider=lambda: settings.login_max_failures,
+    window_s_provider=lambda: settings.login_window_seconds,
+    max_keys_provider=lambda: settings.login_max_tracked_keys,
+    key_prefix="rag:login:user:",
 )
 _IP_FAILURES = SlidingWindowLimiter(
-    max_failures=settings.login_max_ip_failures,
-    window_s=settings.login_window_seconds,
-    max_keys=settings.login_max_tracked_keys,
+    max_events_provider=lambda: settings.login_max_ip_failures,
+    window_s_provider=lambda: settings.login_window_seconds,
+    max_keys_provider=lambda: settings.login_max_tracked_keys,
+    key_prefix="rag:login:ip:",
 )
 
 
 def reset_login_rate_limits() -> None:
-    """清空两个限流器（测试用；也便于运维在误锁时手工解锁）。"""
-    _LOGIN_FAILURES._data.clear()
-    _IP_FAILURES._data.clear()
+    """清空两个登录限流器（测试隔离；也便于运维在误锁时手工解锁）。"""
+    _LOGIN_FAILURES.clear_all()
+    _IP_FAILURES.clear_all()
+    _LOGIN_FAILURES.reset_redis_state()
+    _IP_FAILURES.reset_redis_state()
 
 
 def _client_ip(http_request: Request) -> str:
@@ -163,9 +110,14 @@ async def login(request: LoginRequest, http_request: Request, db: AsyncSession =
     """
     user_key, ip_key = _login_keys(http_request, request.username)
     if _LOGIN_FAILURES.is_blocked(user_key) or _IP_FAILURES.is_blocked(ip_key):
+        retry_after = max(
+            _LOGIN_FAILURES.retry_after(user_key),
+            _IP_FAILURES.retry_after(ip_key),
+        )
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail="登录失败次数过多，请 1 分钟后再试",
+            headers={"Retry-After": str(max(1, int(math.ceil(retry_after))))},
         )
 
     user = (
@@ -228,5 +180,12 @@ async def me(user: User | None = Depends(get_current_user)):
     auth_enabled=False（开发模式）时返回 dev 占位用户，前端不会误判为未登录。
     """
     if user is None:
-        return UserOut(username="dev", role="dev", is_active=True)
-    return UserOut(username=user.username, role=user.role, is_active=user.is_active)
+        return UserOut(
+            username="dev", tenant_id="default", role="dev", is_active=True
+        )
+    return UserOut(
+        username=user.username,
+        tenant_id=user.tenant_id or "default",
+        role=user.role,
+        is_active=user.is_active,
+    )

@@ -1,0 +1,22 @@
+{
+  "suite": "end_to_end",
+  "source": "上一轮记录：backend/output/end_to_end_result.md（66 条，Reranker=False）。数字采集于本轮代码变更前，代码变更后需重跑 scripts/eval_end_to_end.py 刷新再用于门禁。",
+  "summary": {
+    "n": 66,
+    "reranker_enabled": false,
+    "rerank_top_k": 30,
+    "rerank_timeout": 1.5,
+    "answer_correctness": 1.0,
+    "retrieval_hit_rate": 1.0,
+    "citation_precision": 0.3343,
+    "citation_recall": 1.0,
+    "citation_valid_rate": 1.0,
+    "latency_p50_ms": 5351.0,
+    "latency_p95_ms": 14879.0,
+    "latency_mean_ms": 6603.0,
+    "avg_prompt_tokens": 4865.7,
+    "avg_completion_tokens": 859.1,
+    "avg_cost_cny": 0.016604,
+    "total_cost_cny": 1.095862
+  }
+}

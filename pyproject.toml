@@ -1,0 +1,28 @@
+[tool.ruff]
+# 本地 venv 为 Python 3.10，Docker/CI 为 3.11；target-version 取最低支持版本，
+# 保证仓库代码在两种解释器上都被覆盖。
+target-version = "py310"
+line-length = 120
+extend-exclude = [
+    ".venv",
+    "models",
+    "uploads",
+    "backend/uploads",
+    "backend/output",
+]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F"]
+
+[tool.mypy]
+python_version = "3.11"
+ignore_missing_imports = true
+# 渐进式类型检查：只报告 files 中显式列出的模块，不把依赖模块的存量问题算进来。
+# 扩大范围时删掉这一行即可（当前全 app 仍有约 30 个历史类型错误）。
+follow_imports = "skip"
+files = [
+    "backend/app/access.py",
+    "backend/app/utils",
+    "backend/app/services/evidence.py",
+    "backend/app/thread_ids.py",
+]

@@ -11,6 +11,13 @@ class QueryLog(Base):
     __tablename__ = "query_logs"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    tenant_id: Mapped[str] = mapped_column(
+        String(64), default="default", server_default="default", index=True,
+        comment="租户 ID",
+    )
+    owner_id: Mapped[int | None] = mapped_column(
+        Integer, nullable=True, index=True, comment="查询用户 ID；NULL 为本地演示"
+    )
     question: Mapped[str] = mapped_column(Text, nullable=False, comment="用户原始问题")
     answer: Mapped[str] = mapped_column(Text, default="", comment="系统生成的答案")
     citations: Mapped[dict] = mapped_column(
@@ -27,6 +34,9 @@ class QueryLog(Base):
     # 性能指标
     latency_ms: Mapped[int] = mapped_column(Integer, default=0, comment="端到端延迟(ms)")
     llm_tokens_used: Mapped[int] = mapped_column(Integer, default=0, comment="LLM 总 token 消耗")
+    prompt_tokens: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    completion_tokens: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    estimated_cost_cny: Mapped[float] = mapped_column(Float, default=0.0, server_default="0")
     # 执行路径与结果
     use_agentic: Mapped[bool] = mapped_column(
         Boolean, default=False, comment="是否走 Agentic 多步检索"

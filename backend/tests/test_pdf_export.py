@@ -61,7 +61,9 @@ class TestDownloadPdfEndpoint:
         report.status = "ready"
         report.content = "# 报告"
         db = MagicMock()
-        db.get = AsyncMock(return_value=report)
+        result = MagicMock()
+        result.scalar_one_or_none.return_value = report
+        db.execute = AsyncMock(return_value=result)
 
         with patch.object(rmod, "markdown_to_pdf", new=AsyncMock(return_value=b"%PDF-1.4 x")):
             resp = await rmod.download_report(1, "pdf", db)
@@ -77,7 +79,9 @@ class TestDownloadPdfEndpoint:
         report = MagicMock()
         report.status = "generating"
         db = MagicMock()
-        db.get = AsyncMock(return_value=report)
+        result = MagicMock()
+        result.scalar_one_or_none.return_value = report
+        db.execute = AsyncMock(return_value=result)
 
         with pytest.raises(HTTPException) as e:
             await rmod.download_report(1, "pdf", db)
@@ -91,7 +95,9 @@ class TestDownloadPdfEndpoint:
         report.status = "ready"
         report.content = "x"
         db = MagicMock()
-        db.get = AsyncMock(return_value=report)
+        result = MagicMock()
+        result.scalar_one_or_none.return_value = report
+        db.execute = AsyncMock(return_value=result)
 
         with patch.object(
             rmod, "markdown_to_pdf", new=AsyncMock(side_effect=RuntimeError("chrome 挂了"))

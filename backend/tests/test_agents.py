@@ -70,8 +70,12 @@ class TestCriticAgent:
             assert result["critic_verdict"].sufficient is True
 
     @pytest.mark.asyncio
-    async def test_max_iterations_force_stop(self):
-        """达到最大迭代次数时应强制判定为充分（防死循环）"""
+    async def test_critic_no_longer_forces_stop_at_max_iterations(self):
+        """F11：Critic 只做判断——达到上限也如实返回 insufficient，不改写语义。
+
+        强制终止的唯一权威出口在编排层（graph.critic_node / 流式循环 /
+        should_continue_retrieval），Critic 自己不能再改 sufficient / reasoning。
+        """
         from app.services.agents.critic import critic_agent
 
         mock_llm = _make_mock_llm(
@@ -82,12 +86,17 @@ class TestCriticAgent:
             state = {
                 "question": "RAG 是什么",
                 "retrieved_chunks": [{"content": "RAG 是检索增强生成", "document_title": "d"}],
-                "iterations": 3,  # 达到上限
+                "iterations": 3,  # 已达上限
+                "max_iterations": 3,
             }
 
             result = await critic_agent.critique(state)
-            assert result["critic_verdict"].sufficient is True  # 强制终止
-            assert "强制终止" in result["critic_verdict"].reasoning
+
+        verdict = result["critic_verdict"]
+        assert verdict.sufficient is False          # 不再强制终止
+        assert verdict.reasoning == "信息不足"       # 没有被追加「强制终止」
+        assert "强制终止" not in verdict.reasoning
+        assert verdict.suggested_queries == ["再查一次"]
 
 
 class TestSynthesizerAgent:

@@ -1,0 +1,28 @@
+# 开发/评测工具（精确版本，F30 / R9-1）。运行期依赖见 requirements.txt。
+#
+# CI 与本地开发统一安装同源统一锁（运行期 + 测试/评测一次解析，全部带 hash）：
+#   pip install --require-hashes -r requirements-ci.txt
+# 重新生成统一锁：
+#   uv pip compile requirements.in requirements-dev.txt --constraint requirements.txt \
+#       --python-version 3.11 --python-platform linux \
+#       --extra-index-url https://download.pytorch.org/whl/cpu --generate-hashes -o requirements-ci.txt
+#
+# 说明：
+#   - 本文件只列直接依赖的精确版本；完整传递闭包（含运行期包）见 requirements-ci.txt；
+#   - requirements.txt 受 constraints-runtime.txt 约束（huggingface-hub 限制在 2.0 以下、
+#     fsspec 限制在 2026.6.0 及以下），与 datasets==5.0.1 兼容，二者可同时安装；
+#   - ragas / datasets / langchain-community 仅评测脚本使用；
+#   - rank-bm25 仅 backend/scripts/eval_tokenizer.py 使用。
+
+ruff==0.8.4
+mypy==1.13.0
+pre-commit==4.0.1
+
+pytest==9.1.1
+pytest-asyncio==1.4.0
+pytest-cov==7.1.0
+
+ragas==0.3.1
+datasets==5.0.1
+langchain-community==0.4.2
+rank-bm25==0.2.2

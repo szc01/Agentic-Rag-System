@@ -1,0 +1,54 @@
+# F34：真实 PostgreSQL + pgvector 集成测试栈（可选，独立于主 docker-compose.yml）
+# 启动: docker compose -f docker-compose.integration.yml up -d --wait
+# 运行:
+#   RUN_PG_INTEGRATION=1 \
+#   PG_INTEGRATION_URL=postgresql+asyncpg://rag_test:rag_test@localhost:55432/rag_test \
+#   python -m pytest tests/test_pg_integration.py -q
+# 停止并删除测试数据卷: docker compose -f docker-compose.integration.yml down -v
+# 仅用于测试（库名 rag_test 以 _test 结尾）；端口 55432/56379 避让主栈 5432/6379。
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: rag-integration-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: rag_test
+      POSTGRES_PASSWORD: rag_test
+      POSTGRES_DB: rag_test
+    ports:
+      - "55432:5432"
+    volumes:
+      - integration_pgdata:/var/lib/postgresql/data
+      - ./scripts/init-db.sql:/docker-entrypoint-initdb.d/init-db.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U rag_test -d rag_test"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+      start_period: 5s
+    networks:
+      - rag-integration-net
+
+  redis:
+    image: redis:7-alpine
+    container_name: rag-integration-redis
+    restart: unless-stopped
+    ports:
+      - "56379:6379"
+    volumes:
+      - integration_redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    networks:
+      - rag-integration-net
+
+volumes:
+  integration_pgdata:
+  integration_redisdata:
+
+networks:
+  rag-integration-net:
+    driver: bridge

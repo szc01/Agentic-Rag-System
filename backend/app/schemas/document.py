@@ -1,6 +1,5 @@
 """文档相关 Pydantic 模型"""
-from pydantic import BaseModel, Field
-from typing import Optional
+from pydantic import BaseModel
 from datetime import datetime
 
 
@@ -11,6 +10,9 @@ class DocumentUploadResponse(BaseModel):
     file_type: str
     status: str
     total_chunks: int = 0
+    job_id: int | None = None
+    version: int = 1
+    deduplicated: bool = False
     message: str = "文档上传成功，正在解析..."
 
 
@@ -24,6 +26,8 @@ class DocumentDetail(BaseModel):
     summary: str = ""
     total_chunks: int
     status: str
+    version: int = 1
+    owner_id: int | None = None
     created_at: datetime
 
     model_config = {"from_attributes": True}

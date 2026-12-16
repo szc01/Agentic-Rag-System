@@ -1,5 +1,5 @@
 """文档分片 ORM 模型（含 pgvector 向量字段）"""
-from sqlalchemy import String, Text, DateTime, Integer, Float, JSON, ForeignKey
+from sqlalchemy import String, Text, DateTime, Integer, JSON, ForeignKey
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.sql import func
 from pgvector.sqlalchemy import Vector
@@ -7,12 +7,25 @@ from pgvector.sqlalchemy import Vector
 from app.database import Base
 from app.config import settings
 
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:  # 仅类型检查时导入，避免 ORM 模型循环引用
+    from app.models.document import Document
+
 
 class Chunk(Base):
     """文档分片（知识库最小检索单元）"""
     __tablename__ = "chunks"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    tenant_id: Mapped[str] = mapped_column(
+        String(64), default="default", server_default="default", index=True,
+        comment="租户 ID（与文档一致，便于向量检索直接过滤）",
+    )
+    owner_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True,
+        comment="文档所有者快照",
+    )
     document_id: Mapped[int] = mapped_column(
         Integer, ForeignKey("documents.id", ondelete="CASCADE"), nullable=False, index=True
     )

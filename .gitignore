@@ -50,8 +50,13 @@ Thumbs.db
 htmlcov/
 .coverage
 .pytest_cache/
+.pytest-tmp/
 # pytest 临时目录（scripts/run_pytest.py 用 --basetemp 指到项目内，避开系统 Temp 的批量删除防护）
 .pytest_tmp/
+
+# 类型检查 / lint 缓存
+.mypy_cache/
+.ruff_cache/
 
 # Alembic（版本文件保留，但数据文件忽略）
 alembic/versions/*.pyc

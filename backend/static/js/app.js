@@ -39,10 +39,11 @@
     return h;
   }
 
-  // 401 统一处理：清掉失效令牌、刷新登录态并弹登录框
-  // （不清 token 会停在“已登录却反复弹窗”的矛盾状态）
+  // 401 统一处理：清掉失效令牌、清空当前会话对话与进行中的流式请求，
+  // 刷新登录态并弹登录框（不清 token 会停在“已登录却反复弹窗”的矛盾状态）
   function handleUnauthorized() {
     setToken('');
+    clearConversationState('auth');
     refreshLoginStatus();
     showLoginModal();
   }
@@ -97,9 +98,11 @@
   };
   // 多轮对话状态：每轮完整记录（问题/答案/引用/置信度/耗时/反馈），localStorage 持久化
   const MAX_HISTORY_TURNS = 4;   // 带给后端做指代消解的历史轮数上限
+  const MAX_HISTORY_CHARS = 2000; // 与后端 ChatMessage.content 的 max_length 对齐
   const STORAGE_KEY = 'agentic_rag_chat_v1';
   let turns = [];                // [{id, question, answer, citations, confidence, latency, queryLogId, feedback, agentic}]
   let currentTurnId = null;      // 正在流式渲染的 turn id
+  let activeStream = null;       // 进行中的 SSE：{ controller, reason, aborted, turnId }
 
   // Agent 流程节点图：stage → 节点 + 状态
   const NODE_BY_STAGE = {
@@ -174,6 +177,10 @@
       turn.citations = Array.isArray(data) ? data : [];
     } else if (event === 'done') {
       setNodeState('synthesizer', 'done');
+      if (typeof data.answer === 'string' && data.answer) turn.answer = data.answer;
+      turn.error = null;
+      turn.interrupted = false;
+      turn.stopped = false;
       if (typeof data.confidence_score === 'number') turn.confidence = data.confidence_score;
       if (typeof data.latency_ms === 'number') turn.latency = data.latency_ms;
       turn.queryLogId = data.query_log_id;
@@ -191,12 +198,35 @@
       currentTurnId = null;
       enableSearch(true);
     } else if (event === 'error') {
-      const body = currentTurnBody();
-      if (body) body.innerHTML = '<span class="msg-error">出错了：' + esc(data.message || '未知错误') + '</span>';
+      // 保留错误态：answer 置空，交给 finalizeTurn/renderTurn 统一渲染，
+      // 这样刷新页面从 localStorage 恢复时也不会退回「思考中…」或半截答案。
+      turn.answer = '';
+      turn.error = data.message || '未知错误';
+      turn.interrupted = false;
+      turn.stopped = false;
       finalizeTurn(turn);
       currentTurnId = null;
       enableSearch(true);
     }
+  }
+
+  function abortActiveStream(reason) {
+    if (!activeStream) return;
+    activeStream.reason = reason || 'user';
+    activeStream.aborted = true;
+    try { activeStream.controller.abort(); } catch (e) { /* 已结束 */ }
+  }
+
+  // 登出 / 401 / 清空对话共用：中止流、清内存与存储、DOM 回到占位提示、重置 trace。
+  // 只删本应用的对话键，不碰其他 localStorage 数据。
+  function clearConversationState(reason) {
+    abortActiveStream(reason || 'clear');
+    turns = [];
+    currentTurnId = null;
+    try { localStorage.removeItem(STORAGE_KEY); } catch (e) { /* 存储不可用时忽略 */ }
+    showChatPlaceholder();
+    resetTrace();
+    enableSearch(true);
   }
 
   function saveTurns() {
@@ -211,8 +241,34 @@
 
   function enableSearch(on) {
     const btn = $('#search-btn');
-    btn.disabled = !on;
-    btn.textContent = on ? '发送' : '生成中…';
+    if (btn) {
+      btn.disabled = !on;
+      btn.textContent = on ? '发送' : '生成中…';
+    }
+    const stop = $('#stop-btn');
+    if (stop) {
+      stop.hidden = on;
+      stop.disabled = on;
+    }
+  }
+
+  // 助手气泡内容：错误态优先；中断保留已输出内容并附明确重试提示；停止不报错。
+  function assistantBodyHtml(turn) {
+    if (turn.error) {
+      return '<span class="msg-error">出错了：' + esc(turn.error) + '</span>';
+    }
+    if (turn.answer) {
+      let html = renderMarkdown(turn.answer);
+      if (turn.interrupted) {
+        html += '<div class="msg-interrupted">连接中断，回答可能不完整，请重新发送问题重试。</div>';
+      } else if (turn.stopped) {
+        html += '<div class="msg-stopped">已停止生成</div>';
+      }
+      return html;
+    }
+    if (turn.interrupted) return '<span class="msg-error">连接中断，请稍后重试</span>';
+    if (turn.stopped) return '<span class="msg-typing">已停止生成</span>';
+    return '<span class="msg-typing">思考中…</span>';
   }
 
   // ── 对话消息渲染 ────────────────────────────────
@@ -238,11 +294,38 @@
     const title = document.createElement('div');
     title.className = 'cite-title';
     title.textContent = '《' + (c.document_title || '未知来源') + '》' + (c.section ? ' · ' + c.section : '');
+    card.appendChild(title);
+
+    // F20：定位信息（页码 / 片段序号）。旧 localStorage 历史缺字段时整行不渲染。
+    const locParts = [];
+    if (typeof c.page_num === 'number' && isFinite(c.page_num)) locParts.push('第 ' + c.page_num + ' 页');
+    if (typeof c.chunk_index === 'number' && isFinite(c.chunk_index)) locParts.push('片段 #' + c.chunk_index);
+    if (locParts.length) {
+      const loc = document.createElement('div');
+      loc.className = 'cite-loc';
+      loc.textContent = locParts.join(' · ');
+      card.appendChild(loc);
+    }
+
     const snip = document.createElement('div');
     snip.className = 'cite-snippet';
     snip.textContent = c.content_snippet || '';
-    card.appendChild(title);
     card.appendChild(snip);
+
+    // F20：可展开的被引原文，供人工核对（chunk_content 上限 2000 字）。
+    // 全程 textContent 写入，不做任何 HTML 字符串拼接。
+    if (typeof c.chunk_content === 'string' && c.chunk_content) {
+      const details = document.createElement('details');
+      details.className = 'cite-original';
+      const summary = document.createElement('summary');
+      summary.textContent = '查看被引原文';
+      const body = document.createElement('div');
+      body.className = 'cite-original-body';
+      body.textContent = c.chunk_content;
+      details.appendChild(summary);
+      details.appendChild(body);
+      card.appendChild(details);
+    }
     return card;
   }
 
@@ -265,9 +348,7 @@
 
     const body = document.createElement('div');
     body.className = 'msg-body markdown-body';
-    body.innerHTML = turn.answer
-      ? renderMarkdown(turn.answer)
-      : '<span class="msg-typing">思考中…</span>';
+    body.innerHTML = assistantBodyHtml(turn);
     asst.appendChild(body);
 
     const meta = document.createElement('div');
@@ -340,7 +421,8 @@
       const body = wrap.querySelector('.msg-assistant .msg-body');
       if (body) {
         body.classList.remove('streaming');
-        if (turn.answer) body.innerHTML = renderMarkdown(turn.answer);
+        // 错误态优先：不允许用 turn.answer（可能是空串或半截 token）覆盖错误提示
+        body.innerHTML = assistantBodyHtml(turn);
       }
       updateTurnMeta(turn, wrap);
       renderTurnCitations(turn, wrap);
@@ -354,13 +436,33 @@
     const hist = [];
     const past = turns.slice(0, -1).slice(-MAX_HISTORY_TURNS);
     for (const t of past) {
-      hist.push({ role: 'user', content: t.question });
-      if (t.answer) hist.push({ role: 'assistant', content: t.answer });
+      // 后端 ChatMessage.content 上限 2000 字：超长答案必须先裁掉，
+      // 否则多轮请求会 422（答案越长越容易触发）。
+      hist.push({ role: 'user', content: String(t.question || '').slice(0, MAX_HISTORY_CHARS) });
+      if (t.answer) {
+        hist.push({ role: 'assistant', content: String(t.answer).slice(0, MAX_HISTORY_CHARS) });
+      }
     }
     return hist;
   }
 
+  class StreamInterruptedError extends Error {
+    constructor(message) {
+      super(message || '连接中断，回答未完成，请重试');
+      this.name = 'StreamInterruptedError';
+    }
+  }
+
+  class HttpStatusError extends Error {
+    constructor(status, message) {
+      super(message || ('请求失败 (' + status + ')'));
+      this.name = 'HttpStatusError';
+      this.status = status;
+    }
+  }
+
   async function runSearch() {
+    if (activeStream) return; // 并发发送防护：已有流进行中不启动第二个
     const question = $('#search-input').value.trim();
     if (!question) return;
     const useAgentic = $('#agentic-toggle').checked;
@@ -377,6 +479,8 @@
       queryLogId: null,
       feedback: null,
       agentic: useAgentic,
+      stopped: false,
+      interrupted: false,
     };
     turns.push(turn);
     currentTurnId = turn.id;
@@ -386,63 +490,179 @@
     enableSearch(false);
     $('#search-input').value = '';
 
-    try {
-      await streamSSE('/api/search/chat/stream', {
-        question: question, top_k: 5, use_agentic: useAgentic, history: buildHistory(),
-      }, handleStreamEvent);
-    } catch (e) {
-      const wrap = currentTurnWrap();
-      if (wrap) {
-        const body = wrap.querySelector('.msg-assistant .msg-body');
-        if (body) body.innerHTML = '<span class="msg-error">请求失败：' + esc(e.message) + '</span>';
+    const payload = {
+      question: question, top_k: 5, use_agentic: useAgentic, history: buildHistory(),
+    };
+    await executeStream(turn, payload);
+  }
+
+  function resetTurnForRetry(turn) {
+    turn.answer = '';
+    turn.citations = [];
+    turn.error = null;
+    turn.interrupted = false;
+    turn.stopped = false;
+    const wrap = currentTurnWrap();
+    if (wrap) {
+      const body = wrap.querySelector('.msg-assistant .msg-body');
+      if (body) {
+        body.classList.remove('streaming');
+        body.innerHTML = '<span class="msg-typing">连接中断，正在自动重试…</span>';
       }
-      finalizeTurn(turn);
-      currentTurnId = null;
-      resetTrace();
-      enableSearch(true);
+    }
+  }
+
+  async function executeStream(turn, payload) {
+    let retried = false;
+    while (true) {
+      const stream = {
+        controller: new AbortController(),
+        reason: null,
+        aborted: false,
+        turnId: turn.id,
+      };
+      activeStream = stream;
+      enableSearch(false);
+      try {
+        await streamSSE('/api/search/chat/stream', payload, (event, data) => {
+          if (!stream.aborted) handleStreamEvent(event, data);
+        }, stream.controller.signal);
+        if (activeStream === stream) activeStream = null;
+        if (currentTurnId === turn.id) currentTurnId = null;
+        enableSearch(true);
+        return;
+      } catch (e) {
+        if (activeStream === stream) activeStream = null;
+        if (e && e.name === 'AbortError') {
+          // 登出/401/清空已自行清理并恢复 UI；主动停止只收尾当前轮，不报模型错误。
+          if (stream.reason === 'logout' || stream.reason === 'clear' || stream.reason === 'auth') {
+            return;
+          }
+          if (currentTurnId === turn.id) {
+            turn.stopped = true;
+            turn.interrupted = false;
+            turn.error = null;
+            finalizeTurn(turn);
+            currentTurnId = null;
+          }
+          enableSearch(true);
+          return;
+        }
+        if (stream.aborted) return; // 清理流程已 abort 该流，忽略后续异常
+        if (e && e.name === 'HttpStatusError') {
+          // 401 已由 streamSSE 走统一清理；429 等直接展示后端 detail，不自动重试
+          if (currentTurnId === turn.id) {
+            turn.answer = '';
+            turn.error = e.message;
+            turn.interrupted = false;
+            turn.stopped = false;
+            finalizeTurn(turn);
+            currentTurnId = null;
+            resetTrace();
+          }
+          enableSearch(true);
+          return;
+        }
+
+        // 流提前结束/网络异常：首 token 前最多自动重试一次；已有输出则不重试。
+        const hasOutput = Boolean(turn.answer) ||
+          (Array.isArray(turn.citations) && turn.citations.length > 0);
+        if (!hasOutput && !retried) {
+          retried = true;
+          resetTurnForRetry(turn);
+          continue;
+        }
+        if (hasOutput) {
+          turn.interrupted = true;
+          turn.error = null;
+          if (currentTurnId === turn.id) {
+            finalizeTurn(turn);
+            currentTurnId = null;
+          }
+        } else {
+          turn.answer = '';
+          turn.error = (e && e.message) || '连接中断，请稍后重试';
+          turn.interrupted = false;
+          if (currentTurnId === turn.id) {
+            finalizeTurn(turn);
+            currentTurnId = null;
+            resetTrace();
+          }
+        }
+        enableSearch(true);
+        return;
+      }
     }
   }
 
   // 基于 fetch 的手写 SSE 客户端（POST 无法用 EventSource）
-  async function streamSSE(url, body, onEvent) {
-    const resp = await fetch(url, {
-      method: 'POST',
-      headers: authHeaders({ 'Content-Type': 'application/json' }),
-      body: JSON.stringify(body),
-    });
+  async function streamSSE(url, body, onEvent, signal) {
+    let resp;
+    try {
+      resp = await fetch(url, {
+        method: 'POST',
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(body),
+        signal: signal,
+      });
+    } catch (e) {
+      if (e && e.name === 'AbortError') throw e;
+      throw new StreamInterruptedError('网络连接中断，请检查网络后重试');
+    }
     if (!resp.ok) {
       if (resp.status === 401) { handleUnauthorized(); }
       let msg = '请求失败 (' + resp.status + ')';
       try { const j = await resp.json(); msg = j.detail || msg; } catch (e) { /* ignore */ }
-      throw new Error(msg);
+      throw new HttpStatusError(resp.status, msg);
     }
-    if (!resp.body) throw new Error('浏览器不支持流式响应');
+    if (!resp.body || typeof resp.body.getReader !== 'function') {
+      throw new StreamInterruptedError('浏览器不支持流式响应');
+    }
 
     const reader = resp.body.getReader();
     const decoder = new TextDecoder();
     let buffer = '';
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      buffer = buffer.replace(/\r\n/g, '\n');
-      let idx;
-      while ((idx = buffer.indexOf('\n\n')) >= 0) {
-        const raw = buffer.slice(0, idx);
-        buffer = buffer.slice(idx + 2);
-        const evt = parseSSE(raw);
-        if (evt) onEvent(evt.event, evt.data);
+    let terminal = false;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        buffer = buffer.replace(/\r\n/g, '\n');
+        let idx;
+        while ((idx = buffer.indexOf('\n\n')) >= 0) {
+          const raw = buffer.slice(0, idx);
+          buffer = buffer.slice(idx + 2);
+          const evt = parseSSE(raw);
+          if (evt) {
+            if (evt.event === 'done' || evt.event === 'error') terminal = true;
+            onEvent(evt.event, evt.data);
+          }
+        }
+      }
+    } catch (e) {
+      if (e && e.name === 'AbortError') throw e;
+      throw new StreamInterruptedError('连接中断，回答未完成，请重试');
+    }
+    // 流关闭前残留的最后一个事件（缺尾随空行时也尽量处理）
+    if (buffer.trim()) {
+      const evt = parseSSE(buffer);
+      if (evt && (evt.event !== 'message' || evt.data !== '')) {
+        if (evt.event === 'done' || evt.event === 'error') terminal = true;
+        onEvent(evt.event, evt.data);
       }
     }
+    if (!terminal) throw new StreamInterruptedError('连接中断，回答未完成，请重试');
   }
 
   function parseSSE(raw) {
     let event = 'message';
     const dataLines = [];
-    for (const line of raw.split('\n')) {
+    for (const line of raw.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n')) {
       if (line.startsWith('event:')) event = line.slice(6).trim();
       else if (line.startsWith('data:')) dataLines.push(line.slice(5).trim());
     }
+    if (event === 'message' && !dataLines.length) return null;
     let data = dataLines.join('\n');
     try { data = JSON.parse(data); } catch (e) { /* 保留原始字符串 */ }
     return { event: event, data: data };
@@ -487,6 +707,7 @@
 
   function doLogout() {
     setToken('');
+    clearConversationState('logout');
     refreshLoginStatus();
   }
 
@@ -497,8 +718,8 @@
     if (t) {
       el.textContent = '已登录 · 点击登出';
       el.classList.add('logged-in');
-      // 静默校验令牌是否仍有效（401 时 api() 会清掉无效令牌并提示重新登录）
-      api('/api/auth/me').catch(() => { setToken(''); refreshLoginStatus(); });
+      // 静默校验令牌是否仍有效（401 时 api() 会走统一清理并提示重新登录）
+      api('/api/auth/me').catch(() => { if (getToken()) handleUnauthorized(); });
     } else {
       el.textContent = '未登录 · 点击登录';
       el.classList.remove('logged-in');
@@ -517,6 +738,7 @@
   $('#login-password').addEventListener('keydown', loginOnEnter);
 
   $('#search-btn').addEventListener('click', runSearch);
+  $('#stop-btn').addEventListener('click', () => { abortActiveStream('user'); });
   $('#search-input').addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); runSearch(); }
   });
@@ -539,20 +761,17 @@
     }
   }
 
-  // 清空对话
+  // 清空对话：复用统一对话清理（含中止流式请求），但不清除登录 token
   $('#clear-chat-btn').addEventListener('click', () => {
-    if (!turns.length) return;
+    if (!turns.length && !activeStream) return;
     if (!confirm('确认清空当前对话记录？')) return;
-    turns = [];
-    currentTurnId = null;
-    saveTurns();
-    showChatPlaceholder();
-    resetTrace();
+    clearConversationState('clear');
   });
 
   // ── 知识库 ────────────────────────────────────────────
   const DOC_STATUS = {
-    uploaded: ['已上传', 'badge-uploaded'], parsing: ['解析中', 'badge-parsing'],
+    queued: ['排队中', 'badge-uploaded'], uploaded: ['已上传', 'badge-uploaded'],
+    parsing: ['解析中', 'badge-parsing'], embedding: ['向量化中', 'badge-embedded'],
     embedded: ['向量化中', 'badge-embedded'], ready: ['就绪', 'badge-ready'],
     error: ['失败', 'badge-error'],
   };
@@ -592,12 +811,22 @@
     status.textContent = '上传中（共 ' + files.length + ' 个文件）…';
     try {
       const r = await api('/api/documents/upload-batch', { method: 'POST', body: fd });
-      const ok = r.results.filter((x) => x.status === 'ready').length;
-      const fail = r.results.filter((x) => x.status !== 'ready').length;
-      status.textContent = '上传完成：成功 ' + ok + ' 个' + (fail ? '，失败 ' + fail + ' 个' : '');
+      const ok = r.results.filter((x) => ['queued', 'ready'].includes(x.status)).length;
+      const fail = r.results.filter((x) => x.status === 'failed').length;
+      status.textContent = '已提交：' + ok + ' 个' + (fail ? '，失败 ' + fail + ' 个' : '') + '，后台入库中…';
       if (fail) status.classList.add('error');
       e.target.value = '';
       await loadDocs();
+      for (let i = 0; i < 120; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 2000));
+        const latest = await api('/api/documents');
+        const pending = latest.items.filter((d) => ['queued', 'uploaded', 'parsing', 'embedding'].includes(d.status));
+        await loadDocs();
+        if (!pending.length) {
+          status.textContent = '入库完成';
+          break;
+        }
+      }
     } catch (err) {
       status.textContent = '上传失败：' + err.message;
       status.classList.add('error');
@@ -790,4 +1019,22 @@
     showChatPlaceholder();
   }
   switchView('search');
+
+  // 仅测试显式开启时暴露真实静态脚本内的函数/状态；生产页面不挂载。
+  if (typeof window !== 'undefined' && window.__AGENTIC_RAG_TEST_HOOKS__) {
+    window.__agenticRagTest = {
+      parseSSE: parseSSE,
+      streamSSE: streamSSE,
+      runSearch: runSearch,
+      doLogout: doLogout,
+      handleUnauthorized: handleUnauthorized,
+      clearConversationState: clearConversationState,
+      abortActiveStream: abortActiveStream,
+      getState: () => ({
+        turns: turns,
+        currentTurnId: currentTurnId,
+        activeStream: activeStream,
+      }),
+    };
+  }
 })();

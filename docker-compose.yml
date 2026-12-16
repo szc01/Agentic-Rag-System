@@ -2,6 +2,42 @@
 # 用法: docker compose up -d   (首次启动约 1-2 分钟)
 # 停止: docker compose down    (加 -v 会连数据一起删)
 services:
+  app:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    container_name: rag-app
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql+asyncpg://rag_user:rag_pass@postgres:5432/rag_db
+      SYNC_DATABASE_URL: postgresql://rag_user:rag_pass@postgres:5432/rag_db
+      REDIS_URL: redis://redis:6379/0
+      UPLOAD_DIR: /data/uploads
+      HF_HOME: /models/huggingface
+      LOG_FORMAT: json
+      ALLOWED_EXTENSIONS: .pdf,.docx,.md,.markdown,.txt,.html,.htm
+      CHROME_PATH: /usr/bin/chromium
+    ports:
+      - "8000:8000"
+    volumes:
+      - uploads:/data/uploads
+      - hf_cache:/models/huggingface
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8000/api/ready"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 90s
+    networks:
+      - rag-net
+
   postgres:
     image: pgvector/pgvector:pg16
     container_name: rag-postgres
@@ -39,9 +75,46 @@ services:
     networks:
       - rag-net
 
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    container_name: rag-prometheus
+    restart: unless-stopped
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=15d
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./monitoring/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - prometheusdata:/prometheus
+    depends_on:
+      app:
+        condition: service_healthy
+    networks:
+      - rag-net
+
+  alertmanager:
+    image: prom/alertmanager:v0.27.0
+    container_name: rag-alertmanager
+    restart: unless-stopped
+    command:
+      - --config.file=/etc/alertmanager/alertmanager.yml
+    ports:
+      - "9093:9093"
+    volumes:
+      - ./monitoring/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - alertmanagerdata:/alertmanager
+    networks:
+      - rag-net
+
 volumes:
   pgdata:
   redisdata:
+  uploads:
+  hf_cache:
+  prometheusdata:
+  alertmanagerdata:
 
 networks:
   rag-net:

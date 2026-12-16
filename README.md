@@ -1,42 +1,54 @@
 # Agentic RAG 企业智能搜索与自动调研系统
 
-基于 **多智能体 Agentic 编排 + 混合检索（BM25 + 向量 + Reranker）+ 引用溯源** 的企业级 RAG 平台。上传文档后即可自然语言问答，并自动生成带引用的结构化调研报告。
+> 多智能体 Agentic 编排（LangGraph）+ 混合检索（BM25 + 向量 + Reranker）+ 引用溯源 + MCP 工具集成
 
-> **技术栈**：FastAPI · LangGraph · PostgreSQL + pgvector · Redis · BGE（本地 Embedding / Reranker）· DeepSeek LLM · 原生 JS 前端
+## 成果速览
+
+| 维度 | 指标 |
+|---|---|
+| 检索准确率 | 完整管线 top-1 **74.55%**、MRR **0.7889**、nDCG@5 **0.8026**（四组消融验证） |
+| 查询增强效果 | LLM 改写使复杂查询 top-1 从 62.12% → 71.21%（**+9.09pt**） |
+| 生成质量 | RAGAS 上下文召回 **0.84**、精确度 **0.79**（44 样本） |
+| 端到端 QA | 66 条：正确率 **100%**、引用校验通过率 **100%**、P50 **5.35s**、平均成本 **¥0.0166/次**（本次关闭 Reranker） |
+| 性能治理 | Reranker 超时降级使 P99 从 3.13s → **1.63s**；BM25 快照冷启动提速 **~70×**（838ms→25ms） |
+| 安全隔离 | 租户/所有者过滤覆盖文档、BM25、向量检索、反馈、报告与看板；PII 脱敏与注入检测 |
+| 测试覆盖 | **936** 个 pytest 用例（含权限隔离、PII、注入、引用伪造、任务重试、元数据过滤、MCP 端到端、限流与成本预算、集成栈静态护栏）+ **11** 个 Node 前端行为用例；另有 7 个真实 PG+pgvector 集成用例默认跳过（显式开启后运行） |
+| 评测体系 | **110** 条检索题 + **66** 条端到端 QA + 切分策略对比 + RAGAS + 性能基准 |
+
+## 技术栈
+
+`FastAPI` · `LangGraph` · `PostgreSQL + pgvector` · `Redis` · `BGE（本地 Embedding / Reranker）` · `DeepSeek LLM` · `MCP SDK 2.x` · `Prometheus / Alertmanager` · `pytest / RAGAS` · `Docker Compose`
+
+## 项目亮点
+
+- **可扩展编排架构**：LangGraph StateGraph 编排四智能体（规划→检索→审查→综合），条件边实现审查不充分时自动追加子查询并回检的迭代循环；迭代计数器上限做防死循环兜底；支持同步 / SSE 流式 / 调研报告三种生成模式。
+
+- **混合检索与排序融合**：BM25（自研 jieba 倒排索引 + Okapi 打分）与 pgvector（HNSW + 余弦距离）双路召回，RRF 融合排名后用 CrossEncoder 精排；四组消融实验验证完整管线 top-1 达 74.55%，较单路最优提升 1.82pt。
+
+- **分层容错与降级治理**：精排三层防护——候选截断、超时硬护栏（wait_for）、降级回退（超时后按粗排分数返回 top-k）；BM25 索引 PG JSONB 快照持久化，三层一致性校验（版本号 / chunk_count / 反序列化）脱钩时自动 fallback 全量重建。
+
+- **请求可靠性治理**：JWT 引入令牌版本声明，改密后旧令牌立即失效；用户不存在时执行等价耗时 bcrypt 校验抹平时序差防枚举；启动护栏在开启鉴权但使用占位密钥/默认口令时拒绝启动（fail-fast）。
+
+- **工具集成安全隔离**：MCP 端点加 ASGI 鉴权中间件（复用业务侧令牌校验），会话 ID 加调用方归属前缀实现物理隔离；核心能力以标准 MCP 工具暴露（Streamable HTTP + stdio 双通道），外部 Agent 可发现并调用。
+
+- **可量化评测体系**：自建 110 条检索题 + 66 条端到端 QA，执行四组消融、切分策略对比、RAGAS、答案正确率、引用准确率、延迟和成本评测；936 个默认 pytest 用例覆盖检索降级、流式事件、权限隔离、PII、注入、限流配额、成本预算、MCP 工具与集成测试栈护栏（另有 7 个真实 PG+pgvector 集成用例默认跳过），并有 11 个 Node 内置 `node:test` 用例加载真实前端脚本验证登出清理、SSE 中断重试与停止生成。
+
+- **租户/所有者数据隔离**：`tenant_id + owner_id` 下推到文档 CRUD、BM25 候选、pgvector WHERE、引用回填、反馈、报告和看板；用户 B 无法搜索、删除或反馈用户 A 的文档。
+
+- **可重试异步入库与可观测性**：上传返回持久化 `job_id`，失败指数退避重试，文档内容指纹去重、版本替换与失败补偿；JSON 结构化日志、request_id、Prometheus 指标和 Alertmanager 规则随 Docker Compose 一起启动。
 
 ---
 
-## ✨ 核心特性
+## 架构
 
-- **多智能体 Agentic RAG**：LangGraph 编排 `Planner → Retrieval → Critic → Synthesizer` 四智能体，Critic 判定信息充分性、不足自动补查，迭代上限防死循环。
-- **混合检索 + 查询增强**：BM25 稀疏检索（自研 jieba 倒排索引）+ pgvector 稠密检索（HNSW），RRF 融合 + BGE-Reranker 精排；支持 LLM 查询改写 / HyDE。
-- **可量化评测**：自建 110 条评测集 × 402 分片知识库，四组消融——完整管线 top-1 74.55%、MRR 0.7889、nDCG@5 0.8026；RAGAS 生成质量四指标。
-- **工程化完备**：BM25 索引持久化（PG JSONB 快照，冷启动提速 ~70×）、Reranker 超时降级 + Top-K 截断、检索性能基准、193 个 pytest 用例全绿（含 stdio 协议握手与 MCP 工具端到端）。
-- **JWT 鉴权**：bcrypt 密码哈希 + JWT（HS256），`AUTH_ENABLED=true` 一键启用，前端登录弹窗自动跟随 401。
-- **MCP 工具集成**：核心能力以标准 MCP 工具暴露（Streamable HTTP `/mcp` + stdio 双通道），外部 Agent 可发现并调用。
-- **完整业务闭环**：文档入库 → 多轮对话（指代消解）→ SSE 流式回答 → 引用溯源 → 自动调研报告（MD/PDF）→ 反馈看板。
-
----
-
-## 🏗️ 架构
-
-### 四模块（业务面）
-
-| 模块 | 路由前缀 | 职责 |
-|---|---|---|
-| 文档管理 | `/api/documents` | 上传 / 批量导入 / 列表 / 详情 / 删除 |
-| 搜索问答 | `/api/search` | 单轮检索、Agentic 问答、SSE 流式、反馈 |
-| 调研报告 | `/api/reports` | 后台生成报告、列表、Markdown / PDF 下载 |
-| 运营看板 | `/api/dashboard` | 统计、热点问题、低置信度队列、检索指标 |
-
-### 四智能体（Agent 编排面）
+### 四智能体编排
 
 ```mermaid
 flowchart LR
     Q[用户问题] --> P[Planner 问题分解]
     P --> R[Retrieval 混合检索]
     R --> C[Critic 充分性审查]
-    C -->|信息不足| R
+    C -->|信息不足·自动补查| R
     C -->|信息充分| S[Synthesizer 综合生成]
     S --> A[带引用答案 / 报告]
 ```
@@ -61,280 +73,387 @@ flowchart TB
         SEA["/api/search"]
         REP["/api/reports"]
         DASH["/api/dashboard"]
+        AUTH["JWT + tenant/owner AccessScope"]
+        READY["/api/ready + /metrics"]
     end
 
     subgraph Core[Agentic RAG 核心]
         GRAPH[LangGraph 编排图<br/>Planner → Retrieval → Critic → Synthesizer]
         RET[HybridRetriever<br/>BM25 + pgvector + RRF + Reranker]
         EMB[BGE Embedding / Reranker<br/>本地推理]
+        GUARD[PII 脱敏 + 注入边界 + 引用强校验]
+        JOBS[持久化入库任务<br/>指数退避重试 / 版本替换]
     end
 
     subgraph Store[存储]
         PG[(PostgreSQL + pgvector)]
         RD[(Redis)]
+        PROM[(Prometheus)]
     end
 
     SPA --> API
+    API --> AUTH
     API --> GRAPH
+    API --> JOBS
     GRAPH --> RET
     RET --> EMB
+    GRAPH --> GUARD
     RET --> PG
     RET -. "BM25 索引快照" .-> PG
+    JOBS --> PG
+    READY --> PROM
 ```
+
+### 四模块（业务面）
+
+| 模块 | 路由前缀 | 职责 |
+|---|---|---|
+| 文档管理 | `/api/documents` | 异步上传 / 任务状态 / 版本替换 / 列表 / 删除 |
+| 搜索问答 | `/api/search` | 单轮检索、Agentic 问答、SSE 流式、反馈 |
+| 调研报告 | `/api/reports` | 后台生成报告、列表、Markdown / PDF 下载 |
+| 运营看板 | `/api/dashboard` | 统计、热点问题、低置信度队列、检索指标 |
 
 ---
 
-## 🛠️ 技术栈
+## 快速开始
 
-| 层 | 技术 |
-|---|---|
-| Web 框架 | FastAPI · Uvicorn · SSE（sse-starlette） |
-| Agent 编排 | LangGraph · LangChain |
-| LLM | DeepSeek Chat（兼容任意 OpenAI 格式 API） |
-| 检索 | PostgreSQL + pgvector（HNSW）· 自研 BM25 倒排索引（jieba 分词）· sentence-transformers（BGE） |
-| 查询增强 | LLM 查询改写（rewrite）· HyDE 假设文档向量（默认关，可开关） |
-| 鉴权 | JWT（python-jose）· bcrypt 密码哈希 · `AUTH_ENABLED` 一键开关 |
-| MCP | 官方 `mcp` SDK 2.x · MCPServer · Streamable HTTP + stdio 双传输 |
-| 会话持久化 | LangGraph checkpointer（内存默认，可切 Postgres） |
-| 存储 | PostgreSQL · Redis |
-| 文档解析 | pdfplumber · python-docx · BeautifulSoup · html2text |
-| 报告导出 | python-markdown + Chrome headless（`--print-to-pdf`） |
-| 评测 | pytest · ragas（LLM-as-judge 生成质量四指标） |
-| 前端 | 原生 HTML / CSS / JS（无框架，手写 SSE 客户端与 Markdown 渲染） |
-
----
-
-## 📁 目录结构
-
-```
-agentic-rag-system/
-├── backend/
-│   ├── app/
-│   │   ├── api/                 # documents / search / report / dashboard / admin / auth 路由
-│   │   ├── services/
-│   │   │   ├── agents/          # planner / retrieval / critic / synthesizer
-│   │   │   ├── ingestion.py     # 解析 → 分片 → 向量化 → 入库
-│   │   │   ├── retriever.py     # 混合检索 + Reranker（增量 BM25 索引）
-│   │   │   ├── bm25_persistence.py  # BM25 索引 PG JSONB 快照
-│   │   │   ├── query_enhance.py # 查询改写 + HyDE
-│   │   │   ├── chunker.py       # 多策略智能分片
-│   │   │   ├── embedding.py     # BGE 向量化
-│   │   │   └── parser.py        # 文档解析
-│   │   ├── models/              # ORM（document / chunk / query_log / report / bm25_index_state / user）
-│   │   ├── schemas/             # Pydantic 模型
-│   │   ├── graph.py             # LangGraph 编排图 + 执行函数
-│   │   ├── mcp_server.py        # MCP Server：Streamable HTTP + stdio 双传输
-│   │   ├── security.py          # bcrypt 哈希 + JWT 签发/校验 + 鉴权依赖
-│   │   ├── middleware.py        # 请求耗时 / 状态码日志中间件
-│   │   ├── config.py            # 配置（.env / 环境变量）
-│   │   └── database.py          # 异步引擎 / 会话 / 建表建索引
-│   ├── alembic/                 # 数据库迁移（env.py 从 settings 读 URL；支持离线 --sql）
-│   ├── alembic.ini
-│   ├── scripts/                 # 评测脚本（eval_data / eval_retrieval / eval_ragas / benchmark）
-│   ├── static/                  # 前端 SPA
-│   ├── tests/                   # pytest（193 用例；stdio_session.py 是 stdio 用例的交互助手）
-│   └── output/                  # 评测结果
-├── scripts/                     # e2e 脚本、run_pytest.py、verify_*.py、init-db.sql
-├── docs/                        # 部署文档
-├── docker-compose.yml           # PostgreSQL + pgvector + Redis
-├── requirements.txt
-└── .env.example
-```
-
----
-
-## 🚀 快速开始
-
-### 1. 启动依赖（PostgreSQL + pgvector + Redis）
-
-```bash
-docker compose up -d
-```
-
-首次启动会拉取 `pgvector/pgvector:pg16` 与 `redis:7-alpine`，并执行 `scripts/init-db.sql` 创建扩展。
-
-### 2. 配置环境变量
+### 1. 一键启动完整栈
 
 ```bash
 cp .env.example .env
-# 编辑 .env：至少填写 DEEPSEEK_API_KEY；其余默认值即可本地跑通
+# 编辑 .env：至少填写 OPENAI_API_KEY；生产再配置 JWT_SECRET / ADMIN_PASSWORD
+docker compose up -d --build
 ```
 
-### 3. 安装依赖
+服务地址：
+
+- 应用：<http://localhost:8000>
+- 就绪检查：<http://localhost:8000/api/ready>
+- Prometheus：<http://localhost:9090>
+- Alertmanager：<http://localhost:9093>
+
+### 2. 本地开发模式
 
 ```bash
+docker compose up -d postgres redis
 python -m venv .venv
 # Windows: .venv\Scripts\activate   |   macOS/Linux: source .venv/bin/activate
-pip install -r requirements.txt
+# requirements.txt / requirements-ci.txt 面向 Linux x86_64 / CPython 3.11（带 hash）：
+pip install --require-hashes -r requirements.txt        # 仅运行期（Docker 使用）
+pip install --require-hashes -r requirements-ci.txt     # 运行期 + 测试/评测（本地开发/CI 使用）
+# requirements-ci.txt 与运行期锁同源，运行期包版本与 sha256 hash 与 requirements.txt 逐项一致。
+# 原生 Windows 10/11 或非 3.11 环境请用 WSL/Docker，或按 requirements.in /
+# requirements-dev.txt 生成当前平台锁；不要直接把 Linux 锁文件装到 Windows。
 ```
 
-> 若本机连不上 huggingface.co，先设置镜像：`export HF_ENDPOINT=https://hf-mirror.com`。首次运行会自动下载 BGE embedding / reranker 模型（约 1.5GB）。
+> 若本机连不上 huggingface.co，设置镜像：`export HF_ENDPOINT=https://hf-mirror.com`。首次运行自动下载 BGE Embedding 与 Reranker（合计约 2.3GB）。
 
-### 4. 启动服务
+#### Embedding 配置（换模型前必读）
+
+| 变量 | 默认值 | 说明 |
+|---|---|---|
+| `EMBEDDING_MODEL` | `BAAI/bge-large-zh-v1.5` | 模型名，`EmbeddingService` 构造时读取 |
+| `EMBEDDING_DEVICE` | `cpu` | 推理设备；用 `cuda` 需装对应 torch |
+| `EMBEDDING_DIMENSION` | `1024` | 必须等于模型实际输出维度，并与 `chunks.embedding` 列/迁移里的维度一致 |
+| `EMBEDDING_QUERY_PREFIX` | `为这个句子生成表示以用于检索相关文章：` | 只加在**查询**侧，入库文本不加；换非 BGE 模型时置空 |
+
+- 四个变量由模块级单例 `embedding_service = EmbeddingService()` 在进程启动时读取，**改 `.env` 后必须重启**，热改不生效。
+- 换模型要三件事一起做：改 `EMBEDDING_MODEL`、改 `EMBEDDING_DIMENSION`（含表结构/迁移）、重建全部向量。维度不一致时首次 `embed_texts` 直接抛 `RuntimeError`（信息含模型名、实际维度、配置维度），不会降级成 warning 继续跑出错误检索结果。
+
+#### 运行口径相关配置（F16 / F17 / F18）
+
+| 项 | 默认 / 取值 | 说明 |
+|---|---|---|
+| `CHROME_PATH` | 空 = 自动探测 | 报告 PDF 导出用。留空按 PATH 探测 `chromium/chromium-browser/google-chrome/google-chrome-stable/chrome/msedge`，再试平台常见安装位置；显式填写时必须是真实文件，否则导出报错，不会静默换浏览器。容器用 `/usr/bin/chromium` |
+| 报告正文净化 | 强制，无开关 | `_markdown_to_html` 对渲染结果做白名单净化，危险标签连内容丢弃、`on*`/`srcdoc` 等属性删除、`href`/`src` 仅允许 http/https/mailto/# 与相对路径 |
+| BM25 快照 revision / CAS | 自动，无开关 | 快照 JSON 带自增 `revision`；写入前 `FOR UPDATE` 行锁比对内存基线，冲突只 warning + rollback + 返回 `False`，不覆盖；`force=True` 仅用于 DB 全量重建 |
+| 延迟统计口径 | `percentile_cont(0.95) WITHIN GROUP` | 看板 P95 由 PostgreSQL 有序集聚合计算，`p95_latency_ms = int(round(...))`，空窗口为 0；计数/平均/P95 共用一条 SQL 并统一套租户/所有者 scope |
+| 时间口径 | UTC naive | 所有 naive `TIMESTAMP` 列统一按 UTC 存取，写库走 `app.utils.time.utc_now_naive()`；logging / JWT 的 aware 时间不参与此约定 |
+| 看板查询参数 | hot-queries `limit`[1,100] `days`[1,365]；low-confidence `limit`[1,200]；metrics `days`[1,365] | 越界直接 422，不会把超大参数送到 SQL |
+
+#### 限流、每用户配额与请求成本预算（F32）
+
+通用滑动窗口设施在 `backend/app/rate_limit.py`，登录失败限流已迁移到同一设施；
+内存后端容量有界（LRU 淘汰），`RATE_LIMIT_REDIS_ENABLED=true` 时复用 `REDIS_URL`
+共享多实例计数；Redis 连接/读写失败只记一次 warning 并在冷却期内回退内存，
+不打印 key / 连接串。限额在调用时从 settings 动态读取。
+
+| 变量 | 默认值 | 说明 |
+|---|---|---|
+| `RATE_LIMIT_ENABLED` | `true` | 请求限流与 LLM 配额总开关 |
+| `RATE_LIMIT_WINDOW_SECONDS` | `60` | REST / MCP 短窗口时长（秒） |
+| `RATE_LIMIT_MAX_TRACKED_KEYS` | `10000` | 内存计数器键容量上限 |
+| `RATE_LIMIT_REDIS_ENABLED` | `false` | 开启后复用 `REDIS_URL` 做多实例共享计数 |
+| `SEARCH_RATE_LIMIT_MAX_REQUESTS` | `60` | `GET /api/search` 每用户短窗口上限 |
+| `SEARCH_CHAT_RATE_LIMIT_MAX_REQUESTS` | `60` | `POST /api/search/chat` 每用户短窗口上限 |
+| `SEARCH_STREAM_RATE_LIMIT_MAX_REQUESTS` | `30` | `POST /api/search/chat/stream` 每用户短窗口上限 |
+| `REPORT_GENERATE_RATE_LIMIT_MAX_REQUESTS` | `20` | `POST /api/reports/generate` 每用户短窗口上限 |
+| `MCP_TOOL_RATE_LIMIT_MAX_REQUESTS` | `60` | MCP 每个工具每用户短窗口上限（四个工具均纳入） |
+| `LLM_REQUEST_QUOTA_MAX_REQUESTS` | `100` | 每用户 LLM 请求配额；REST 搜索/对话/流式（`use_agentic=true`，或 `use_agentic=false` 但查询改写/HyDE 增强实际生效时）、报告生成、MCP `agentic_search`/`generate_report`，以及可能触发查询增强的 MCP `hybrid_search` 计数；增强关闭的纯检索不计数 |
+| `LLM_REQUEST_QUOTA_WINDOW_SECONDS` | `3600` | LLM 配额窗口（秒） |
+| `LLM_COST_LIMIT_ENABLED` | `true` | 单次请求 LLM 成本预算开关（按 `usage.py` 的 token 单价估算口径） |
+| `LLM_MAX_REQUEST_COST_CNY` | `1.0` | 单次请求累计成本上限（人民币）；达到后下一次 LLM 调用前短路 |
+| `INGESTION_RETRY_JITTER_RATIO` | `0.2` | 入库指数退避抖动比例 r（钳制 [0,1]）：`delay = base * 2^(attempts-1) * uniform(1-r, 1+r)` |
+
+- 身份键：鉴权开启按「租户 + 用户」隔离（不跨用户共享配额）；开发/匿名按客户端 IP
+  回退；MCP 匿名按请求头/客户端 IP，stdio 明确使用 `mcp:stdio` 键；键不写入日志。
+- REST 超限在进入检索/嵌入/LLM 前返回 HTTP 429 + `Retry-After`（SSE 在建立流前返回
+  HTTP 429，不会先 200 再发 error）；MCP 超限抛 `ToolError` 并在消息中提示等待秒数。
+- 成本预算在 `guarded_ainvoke` / `guarded_astream` 每次真正调用 LLM 前检查当前请求
+  累计成本，超限抛 `LLMCostLimitError`：不计 LLM 供应商失败、不打开熔断器；Planner /
+  Critic / Synthesizer / QueryEnhancer 及 HyDE 增强的宽泛降级均显式重抛，不会用伪造
+  答案冒充成功。REST 返回 429、SSE 发 `error` 事件、MCP 抛 `ToolError`、后台报告
+  `status=failed` 且 `error` 含 `LLMCostLimitError`。
+- 查询增强（rewrite / HyDE）会实际调用 LLM：MCP `hybrid_search` 的检索调用包在
+  `track_usage()` 内，且在查询增强生效时消费每用户 LLM 配额；REST 单轮
+  （`use_agentic=false`）在查询增强生效时同样计入配额，增强关闭的纯检索不扣配额。
+- 防复发回归：`backend/tests/test_rate_limit_cost.py` 覆盖 fake Redis 跨实例共享、
+  Redis 失败回退与单次告警、限流 429/Retry-After、SSE 429、每用户配额隔离与窗口
+  重置（注入时钟）、MCP `ToolError`、成本上限阻断后续 LLM 调用、错误查询日志与
+  重试抖动上下界；conftest 逐用例复位全部限流器。
+
+### 3. 启动服务
 
 ```bash
 cd backend
 python -m uvicorn app:app --port 8000
 ```
 
-浏览器打开 <http://localhost:8000>（前端 SPA），API 前缀 `/api`，健康检查 <http://localhost:8000/api/health>。
+浏览器打开 <http://localhost:8000>，API 前缀 `/api`。`/api/health` 只表示进程存活，
+`/api/ready` 会实际检查数据库连接。
 
-> 模型已缓存时可用离线模式：`HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 python -m uvicorn app:app --port 8000`。
+> 模型已缓存时可用离线模式：`HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 python -m uvicorn app:app --port 8000`
+
+### 开发与质量检查
+
+```bash
+# 在仓库根目录执行（Linux x86_64 / CPython 3.11，带 hash 的统一锁）
+pip install --require-hashes -r requirements-ci.txt       # 运行期 + ruff / mypy / pre-commit / pytest / 评测依赖
+ruff check backend/app backend/tests backend/scripts      # 当前 0 error
+python -m mypy                                            # 只检查 pyproject.toml 固定范围
+pre-commit install && pre-commit run --all-files
+cd backend && python -m pytest tests/ -q                  # 936 passed, 7 skipped
+node --test backend/tests/frontend_app.test.mjs          # 11 passed（Node 22+ 内置 test runner，无 npm 依赖）
+```
+
+- **Ruff**：`target-version = "py310"`（本地 3.10，Docker/CI 3.11），启用
+  `E4/E7/E9/F`；`backend/app`、`backend/tests`、`backend/scripts` 三个目录当前
+  0 error，没有用 per-file ignore，也没有大面积 `# noqa`。
+- **Mypy**：`ignore_missing_imports = true`，固定渐进范围
+  `backend/app/access.py`、`backend/app/utils/`、`backend/app/services/evidence.py`、
+  `backend/app/thread_ids.py`；`follow_imports = "skip"` 让报告只聚焦显式范围。
+  全 `backend/app` 仍有约 30 个历史类型错误，后续逐步扩大，不在本轮堆
+  `# type: ignore`。
+- **Pre-commit**：ruff（`--fix`）+ `end-of-file-fixer` / `trailing-whitespace` /
+  `check-yaml`，另加与 CI 同命令的本地 mypy hook；hook 版本固定在
+  `.pre-commit-config.yaml`。
+- **CI**：`.github/workflows/ci.yml` 在 push / PR 上跑 Python **3.11.9**（与
+  `backend/Dockerfile` 的 `python:3.11.9-slim-bookworm` 对齐），只执行一步
+  `pip install --require-hashes -r requirements-ci.txt`（运行期 + 测试/评测统一锁，
+  一次解析、全部精确固定并带 sha256）。安装后先运行
+  `python scripts/verify_locked_versions.py`，先静态比对两份锁中运行期包的版本与
+  sha256 hash 集合一致，再逐包断言已安装运行期版本未被改写，然后执行 `pip check`
+  与 CPU-only torch 断言，最后 ruff → mypy → pytest。CI 另用
+  `actions/setup-node@v4` 固定 Node 22，并执行
+  `node --test backend/tests/frontend_app.test.mjs`（11 个前端行为用例，不引入 npm 依赖）。
+  仓库不提供 `.env`，默认 pytest 不需要外部 PostgreSQL 或 Redis；7 个真实 PG+pgvector 集成用例默认跳过。
+- 本轮只做了本地 `yaml.safe_load` 校验与同命令实跑，**未在 GitHub 上实际触发
+  流水线**。
+
+### 依赖锁定与镜像（F30 / R9-1）
+
+- `requirements.in`：运行期直接依赖（人类可读），**不含**评分/测试工具；
+  目标解释器为 **CPython 3.11**（linux 平台），生成时叠加 `constraints-runtime.txt`。
+- `constraints-runtime.txt`：运行期锁与评测依赖的兼容约束（`fsspec<=2026.6.0`、
+  `huggingface-hub<2.0`），避免 `datasets==5.0.1` 等 dev 依赖与运行期锁冲突。
+- `requirements.txt`：面向 **CPython 3.11 / Linux x86_64** 的运行期完整传递闭包（123 包），
+  所有包精确 `==` 并带 sha256；`torch==2.14.0+cpu`（cp311 linux 轮子，hash 与统一锁一致），
+  不含 `nvidia-*` / `triton`。Docker 只装这一份，并用 `--require-hashes` 校验。
+- `requirements-ci.txt`：与运行期锁同源的 **统一锁**（163 包）= `requirements.in` +
+  `requirements-dev.txt` 一次解析，全部精确 `==` 并带 sha256；其中运行期 123 个包的版本
+  与 sha256 hash 均与 `requirements.txt` 逐项一致，评测传递依赖（`diskcache`、`pyarrow`、
+  `dill`、`pandas`、`multiprocess`、`aiohttp`、`httpx-sse`、`langchain-classic` 等）也全部锁定。
+  CI 只装这一份。
+- `requirements-dev.txt`：ruff / mypy / pytest / ragas / datasets 等开发与评测直接依赖，
+  同样精确固定版本；不在运行镜像中安装。
+- `scripts/verify_locked_versions.py`：CI 安装统一锁后、`pip check` 前运行，解析两份锁，
+  静态校验运行期包的版本与 sha256 hash 集合逐项一致，并按 `importlib.metadata` 逐包断言
+  运行期版本未被改写；也支持 `--locks-only` 本地静态校验。
+- `backend/Dockerfile`：`python:3.11.9-slim-bookworm` 两阶段构建。builder 装
+  `build-essential` 并 `pip install --require-hashes`、`pip check`、断言
+  `torch.version.cuda is None`；runtime 不保留编译器，只装 Chromium/字体/GL 运行库，
+  以 UID/GID **10001** 的 `app` 用户运行，并预先把 `/app`、`/data/uploads`、
+  `/models/huggingface`、`/tmp/rag-chrome` chown 给该用户。
+- `.dockerignore` 排除 `.env` / `backend/.env`、上传目录、模型缓存、`.github`、
+  `.mypy_cache`、`.ruff_cache`、日志等，避免把密钥与运行数据打进构建上下文。
+- Compose 的 `uploads`、`hf_cache` 是命名卷，首次创建会继承镜像目录属主；若改成
+  bind mount，需要在宿主机 `chown -R 10001:10001` 对应目录。
+- 静态回归：`backend/tests/test_packaging.py`（27 条）检查运行期/统一锁的精度、全量 hash、
+  无 CUDA 包、dev/eval 元数据约束与运行期锁兼容（datasets / ragas / langchain-community）、
+  统一锁与运行期锁逐包版本及 sha256 hash 一致、校验脚本行为、被移除依赖、
+  Dockerfile 多阶段/非 root/无编译器、`.dockerignore` 与 CI 同源锁。镜像构建命令：
+  `docker compose build app`（需本机 Docker daemon；R9-2 本轮仍未实际构建镜像）。
 
 ---
 
-## 📖 API 一览
+## 检索管线
 
-| 方法 | 路径 | 说明 |
-|---|---|---|
-| GET | `/api/health` | 健康检查 |
-| POST | `/api/documents/upload` | 上传单个文档并入库 |
-| POST | `/api/documents/upload-batch` | 批量上传 |
-| GET | `/api/documents` | 分页文档列表 |
-| GET | `/api/documents/{id}` | 文档详情 |
-| DELETE | `/api/documents/{id}` | 删除文档及分片 |
-| GET | `/api/search` | 同步搜索 |
-| POST | `/api/search/chat` | 问答（支持 `history` / `thread_id` 多轮） |
-| POST | `/api/search/chat/stream` | SSE 流式问答 |
-| POST | `/api/search/feedback` | 提交反馈 |
-| POST | `/api/reports/generate` | 创建后台报告 |
-| GET | `/api/reports` | 报告列表 |
-| GET | `/api/reports/{id}/download` | 下载报告（`fmt=markdown` / `fmt=pdf`） |
-| GET | `/api/dashboard/stats` | 知识库统计 |
-| GET | `/api/dashboard/hot-queries` | 热点问题 |
-| GET | `/api/dashboard/low-confidence` | 低置信度队列 |
-| GET | `/api/dashboard/metrics` | 检索性能指标 |
-| GET | `/api/admin/bm25_status` | BM25 索引状态（内存 / PG 快照一致性） |
-| POST | `/api/admin/bm25_rebuild` | 全量重建 BM25 索引并落盘（**需 admin 角色**） |
-| POST | `/api/auth/login` | 登录换取 JWT（免鉴权；失败 5 次/分钟锁定为 429） |
-| GET | `/api/auth/me` | 当前登录用户（前端校验令牌） |
-| POST | `/api/auth/change-password` | 修改当前用户密码（校验原密码） |
-| POST | `/mcp/` | MCP Server（Streamable HTTP）：initialize / tools/list / tools/call |
-| GET | `/mcp/` | MCP Server SSE 下行流通道（同端点，`Accept: text/event-stream`） |
-
-### 鉴权（JWT + bcrypt）
-
-- 默认 `AUTH_ENABLED=false`：本地演示免登录，行为与旧版完全一致。
-- 置 `AUTH_ENABLED=true` 后，只有 `/api/health` 与 `/api/auth/login`（换取令牌入口）保持免鉴权，
-  其余全部 `/api/*` 业务接口（含 `/api/auth/me`、`/api/auth/change-password`）与 `/mcp/` 端点
-  都需要 `Authorization: Bearer <token>`；`/api/admin/*` 额外要求 `admin` 角色（`require_admin`）。
-- 启动时自动种子管理员（`ADMIN_USERNAME` / `ADMIN_PASSWORD`）。**开启鉴权后若仍是默认口令
-  `admin123` 或占位符 `JWT_SECRET`，应用直接拒绝启动**（fail-fast 护栏，不只是 warning）。
-- 密码只存 bcrypt 哈希（直用 bcrypt 库，避开 passlib 与 bcrypt≥4.1 兼容问题）；口令统一截断到
-  bcrypt 的 72 字节上限（中文约 24 字），超长口令不会导致启动/建用户失败。
-- **bcrypt 单次约 0.2s（cost 12）**，登录与种子均放线程池执行，不阻塞事件循环（否则一次登录会卡住
-  所有并发请求）。
-  > 更正记录：本文与代码注释此前写「约 0.9s」。2026-09-22 复测（20 次采样，min 195ms / max 214ms；
-  > 另起 4 个进程抢 CPU 也仅到 252ms）无法复现 0.9s，该值应为当时高负载下的单点测量。**以 0.2s 为准**，
-  > 并注意这是负载敏感量，会随机器与并发变化。
-- 登录防暴力破解（两个维度都要拦）：同 IP + 用户名 1 分钟内失败 5 次会 429；同 IP 换用户名喷洒
-  累计 20 次同样 429。计数器容量有上界（超出按 LRU 淘汰，防内存被打满）。默认单进程内存态，
-  **多实例部署需换 Redis**。
-- 用户不存在与密码错误返回同一条 401，且用户不存在时仍执行一次等价耗时的 bcrypt 校验
-  （否则「存在 vs 不存在」的耗时差可用来枚举用户名）。
-- JWT 携带 `pv`（令牌版本）声明，与 `users.token_version` 比对；**改密后旧令牌立即失效**
-  （否则无状态 JWT 只能等 24h 自然过期）。
-- 令牌无效统一返回「无效或过期的令牌」，不回传底层库异常文本。
-- 前端已对接：401 时清除失效令牌并弹登录框，token 存 `sessionStorage`（关标签页即失效），登出即清除；
-  报告下载走 `fetch` + `Blob` 以携带 Bearer 头（`<a href>` 导航带不上授权头）。
-- CORS 仅放行 `http://localhost:5173` / `http://localhost:3000`，且 `allow_credentials=false`
-  （纯 Bearer 方案；`*` + credentials 会被浏览器回显任意来源并允许带凭证，属反模式）。
-
-### MCP（工具集成标准接口）
-
-- 挂载点：`/mcp/`（Streamable HTTP，远程客户端直连）；stdio 通道：`python -m app.mcp_server`。
-- 暴露工具：`hybrid_search`（单轮混合检索）、`agentic_search`（多智能体问答）、`generate_report`（调研报告）、`knowledge_base_stats`（知识库统计）。
-- 外部 Agent 通过 `tools/list` 发现、`tools/call` 调用，无需了解内部实现。
-- 安全细节：
-  - `AUTH_ENABLED=true` 时 `/mcp/` 需携带合法 Bearer Token（外层 ASGI 中间件校验签名、过期、
-    用户存在且在启用中、令牌版本一致——即改密/停用/删除后旧令牌立刻失效）。
-    这层不可省：mcp 2.x 自带的 DNS rebinding 防护**只看 Host 头**，而 Host 由客户端自由指定，
-    任意能连通端口的客户端伪造 `Host: localhost:8000` 即可匿名调用（并非"仅限局域网"）。
-  - **DNS rebinding 白名单必须显式配置**（`MCP_ALLOWED_HOSTS` / `MCP_ALLOWED_ORIGINS`）。
-    SDK 自动开启防护时把白名单写死为 `127.0.0.1:*` / `localhost:*` / `[::1]:*`，两个坑：
-    ① 模式带 `:*`，所以 `Host: 127.0.0.1`（不带端口）也会被 421；
-    ② **部署到真实域名后 `/mcp` 会对每个请求返回 421**，且发生在鉴权之前，现象是「端点完全不可用」
-    而不是「鉴权失败」。把域名加进 `MCP_ALLOWED_HOSTS` 即可。
-  - 工具入参有长度上限（检索/问答 2000 字符、报告主题 500 字符、`thread_id` 128 字符），
-    `top_k`、`depth` 收敛到 1-20 / 1-5。
-  - 入参校验失败抛 `ToolError` 而非 `ValueError`：mcp SDK 只把 `ToolError` 的**原文**放进
-    `CallToolResult.content` 交给调用方模型读（可据此自我修正重试）；其它异常一律包装成
-    `Error executing tool <name>`，原文只留服务端日志。实测改为 `ToolError` 后，客户端能收到
-    「query 过长（>2000 字符），请精简后重试」。
-  - `agentic_search` 的 `thread_id` 会加上**已校验的调用方用户名**前缀再交给 LangGraph
-    checkpointer（`alice:会话1`），因此不同主体即使传入同一个 `thread_id` 也落在不同会话上，
-    跨用户读历史从「需要额外检查」变成「无法寻址」。stdio 传输无 HTTP 头，退化为 `anonymous:` 前缀。
-  - stdio 模式下 stdout 是 JSON-RPC 通道，故启动信息一律走 stderr；`app/__init__.py` 采用
-    「工厂 + 惰性构造」，使 `python -m app.mcp_server` 不再白构造一整套 FastAPI
-    （实测等价语句 4430ms → 1546ms）。
-
----
-
-## 🧪 测试与校验
-
-```bash
-cd backend
-../.venv/Scripts/python.exe -m pytest tests/ -q                  # 193 passed（约 15s）
-../.venv/Scripts/python.exe -m pytest tests/ -q -m "not subprocess"  # 189 passed（约 6s，跳过真子进程用例）
+```
+用户查询
+  │
+  ├─（可选）LLM 查询改写 → 2-3 个语义变体
+  ├─（可选）HyDE → 假设文档向量
+  │
+  ▼
+BM25 稀疏检索               向量稠密检索
+(jieba 倒排索引+Okapi)    (pgvector HNSW+余弦)
+  │                           │
+  └────── RRF 融合 ──────────┘
+              │
+        CrossEncoder 精排
+     (BGE-Reranker, 超时降级)
+              │
+        top-k 结果 + 来源回填
 ```
 
-根目录的 `scripts/run_pytest.py` 是上面两条命令的等价封装，额外解决两个本机环境问题
-（Git Bash 的 `tail`/`grep` 不可用；pytest 在系统 Temp 下回收旧临时目录会撞上沙箱的
-批量删除防护，导致「全过但 rc=1」）。它把 `--basetemp` 指到项目内的全新目录规避后者，
-并支持 `--repeat N` 重复跑同一批用例来定位 flaky：
-
-```bash
-.venv/Scripts/python.exe scripts/run_pytest.py -m "not subprocess"
-.venv/Scripts/python.exe scripts/run_pytest.py --repeat 5 tests/test_stdio_entry.py
-```
-
-`tests/pytest.ini` 注册了 `subprocess` 标记：4 个用例会启动真实子进程验证「只有真进程才能验证」
-的不变量（stdio 协议握手、无 `RuntimeWarning`、客户端实际收到的错误文案），单个 0.9~4s，
-是全套耗时的主要来源。功能开发时可 `-m "not subprocess"` 跳过，提交前跑全套。
-
-> **写 stdio 用例要注意**：SDK 只把 `initialize` 做成内联处理，其余方法由 task group 并发执行，
-> 而读循环一遇 EOF 就会 `cancel_scope.cancel()` 掉在途 handler。所以「把多条消息一次性灌进
-> stdin 再立刻关闭」的写法会让后续响应随机丢失（表现为 flaky）。
-> 请用 `tests/stdio_session.py` 的 `StdioSession` 逐条交互：发一条 → 等到响应 → 再发下一条。
-
-根目录另有三个可独立执行的证据脚本（都不需要可连的 Postgres）：
-
-| 脚本 | 校验内容 |
+| 组件 | 说明 |
 |---|---|
-| `scripts/verify_review_fixes.py` | 2026-09-22 代码审查结论的逐项复现（鉴权接线、CORS、MCP 鉴权、启动护栏、限流、时序抹平、改密失效、链接白名单） |
-| `scripts/verify_alembic_schema.py` | 离线渲染 alembic DDL，与 `Base.metadata` 逐表逐列逐索引比对（防迁移与模型漂移） |
-| `scripts/check_failed_report.py` / `check_failed_document.py` | 按需排查失败的报告 / 文档解析记录 |
+| BM25 | 自研倒排索引（jieba 分词 + Okapi 打分），支持增量增删与 PG JSONB 快照持久化 |
+| 向量检索 | pgvector 余弦距离 + HNSW 索引，BGE-large-zh-v1.5（1024 维） |
+| RRF 融合 | 排名倒数加和（K=60），只用排名不用分数值，天然解决量纲不一致 |
+| Reranker | BGE CrossEncoder 精排，三层防护（候选截断 + 超时护栏 + 降级回退） |
+| 查询增强 | LLM 改写（多查询召回合并）+ HyDE（假设文档向量），均带开关和失败回退 |
 
----
+### 为什么选择 500 字符切分
 
-## 🗄️ 数据库迁移
+解析器以标题、段落、表格和代码块为优先边界；正文默认目标 500 字符、overlap 50。
+表格按行拆成不超过 `chunk_size` 的块（表头随数据块重复，表头 + 单行本身超限时走硬切），
+代码块按行拆分、单行超长时硬切，保证单块不超过 `chunk_size`，并受 embedding 最大序列
+对应的 1024 字符硬上限约束。
+固定同一个 BM25 评测器对 300/500/800 字符做对比：
 
-两套机制并存，用途不同：
+| chunk_size | chunks | 平均字符数 | top-5 上下文约 | hit@1 | hit@5 | MRR |
+|---|---|---|---|---|---|---|
+| 300 | 288 | 225.6 | 1,128 字 | 67.27% | 78.18% | 0.7208 |
+| **500** | **164** | **383.9** | **1,920 字** | **72.73%** | **78.18%** | **0.7515** |
+| 800 | 98 | 643.2 | 3,216 字 | 74.55% | 78.18% | 0.7606 |
 
-| 机制 | 位置 | 适用场景 |
-|---|---|---|
-| `ensure_schema()` | `app/database.py`，应用启动时自动执行 | 本地开发 / 演示：`create_all` 建表 + 幂等 `ALTER ... IF NOT EXISTS` 补列，开箱即用、无需额外命令 |
-| alembic | `backend/alembic/` | 生产 / 需要可回滚：版本化迁移、可审查 DDL、可 `downgrade` |
+`top-5 上下文约 = 平均字符数 × 5`，只估算正文体积，不含标题、引用标记与实际截断；
+运行期还会受 `AGENTIC_MAX_CONTEXT_CHARS`（默认 12000）约束。500 → 800 时平均
+chunk 字符数增加 **67.5%**（643.2 / 383.9），top-5 上下文同步增加 **67.5%**，
+而 BM25 hit@1 只提升 **1.82pt**（72.73% → 74.55%），MRR 提升 0.0091
+（0.7515 → 0.7606）。
+
+需要明确：**没有在 GPU 上实测 800 字符的端到端延迟**，上表也不含 Reranker 与
+LLM 耗时，不能据此宣称 800 更快或更慢。当前继续选 500 的理由：
+
+1. 精度增益小（hit@1 +1.82pt），上下文体积却增加约 2/3，Reranker 与 LLM 的
+   token 成本同步上升；
+2. 500 在 CPU 精排与 12k 上下文字符预算下更稳，长表格/代码块另有拆块保护；
+3. 300 过细会拆散完整制度条款，hit@1 反而最低。
+
+复验条件：换到 GPU 批处理，或调整 `RERANK_TOP_K` / `AGENTIC_MAX_CONTEXT_CHARS`
+后，重跑 `eval_chunking.py` + `eval_end_to_end.py`，同时看 hit@1、端到端 P95 和
+平均成本；只有「hit@1 增益 ≥ 2pt 且 P95/成本不超预算」才考虑切到 800。完整实验
+见 `backend/output/chunking_result.md`。
+
+### 评测结果 JSON 与质量门禁
+
+- `eval_retrieval.py` 除 Markdown 外写 `backend/output/eval_result.json`
+  （`--json-output` 可改路径），包含 `suite=retrieval`、四组消融与可选 enhance 的
+  `hit_rate` / `mrr` / `ndcg_at_5`、样本数和知识库统计。
+- `eval_end_to_end.py` 写 `backend/output/end_to_end_result.json`
+  （`suite=end_to_end`，summary 含 n / reranker 配置 / 正确率 / 引用指标 /
+  latency / tokens / cost）。
+- `baseline_retrieval.json` / `baseline_end_to_end.json` 的数字来自上一轮
+  Markdown 记录；**代码变更后必须重跑评测刷新**，否则门禁比较的是旧基线。
+- 门禁 fail-closed：文件缺失、JSON 非法、suite 不匹配、指标缺失或 NaN/Inf 都返回 1：
 
 ```bash
 cd backend
-../.venv/Scripts/python.exe -m alembic history                 # 查看迁移链
-../.venv/Scripts/python.exe -m alembic upgrade head            # 升级到最新
-../.venv/Scripts/python.exe -m alembic downgrade -1            # 回退一步
-../.venv/Scripts/python.exe -m alembic upgrade head --sql      # 只生成 SQL，不连库（给 DBA 审查/执行）
+python scripts/eval_gate.py \
+  --baseline-retrieval output/baseline_retrieval.json \
+  --current-retrieval output/eval_result.json \
+  --baseline-e2e output/baseline_end_to_end.json \
+  --current-e2e output/end_to_end_result.json
 ```
 
-- 数据库 URL 不写在 `alembic.ini`，由 `alembic/env.py` 从 `settings.sync_database_url` 读取，
-  避免连接串写两份、改一处忘一处。
-- 新增模型字段后：改 ORM → `alembic revision --autogenerate -m "..."`（需要可连的库）→
-  人工核对生成的迁移 → 同时确认是否需要给 `ensure_schema()` 补一条幂等 `ALTER`（老库走这条）。
-- 改完跑 `python ../scripts/verify_alembic_schema.py`，它会用离线 DDL 和 `Base.metadata` 对账。
+默认检查检索 full 的 `hit_rate@1` / `MRR` / `nDCG@5` 与端到端的
+`answer_correctness` / `citation_valid_rate`，允许绝对下降 0.02（`--max-drop`
+可配）；延迟与成本只打印 `[INFO]`，不参与判定。
+
+### 用户反馈汇总与坏例导出
+
+```bash
+cd backend
+python scripts/eval_feedback.py --days 30 --tenant-id default \
+  --export-bad-cases output/bad_cases.jsonl
+```
+
+输出 `backend/output/feedback_report.md`：helpful / not_helpful 计数与 helpful
+rate、按 `use_agentic` 分组、按置信度分桶（<0.3 / 0.3-0.6 / 0.6-0.8 / >=0.8）、
+最近 not_helpful 列表。`--days` 同时限定时间窗口的上下界；`--export-bad-cases`
+只导出 not_helpful，字段为 `query_log_id/question/confidence/use_agentic/
+created_at`，不含 tenant / owner / 答案内容。
+
+### 为什么使用混合检索 + RRF + Reranker
+
+- BM25 保留代号、参数、制度条款等字面精确匹配，向量检索补足同义改写和跨语言语义；
+- RRF 只依赖排名，不需要把 BM25 与余弦分数强行换算到统一量纲；
+- CrossEncoder 只处理粗排后的少量候选，提高首位精度；超时后回退 RRF，避免精排成为
+  单点故障；
+- 完整管线 top-1 比单路最优高 1.82pt，同时保留 top-5 召回能力。
+
+### 文档、异步入库与增量更新
+
+- 本地文件支持 PDF、DOCX、Markdown、HTML 和 TXT；网页当前指本地 HTML 文件，不含 URL 爬虫；
+- 上传返回 `202 + job_id`，后台任务按指数退避重试，状态为
+  `queued/running/succeeded/failed`；
+- 进程重启后可由管理员调用 `POST /api/admin/ingestion_jobs/recover` 恢复未完成任务；
+- SHA-256 对同租户、同所有者内容去重；
+- `POST /api/documents/{id}/replace` 递增版本并替换分片，解析/向量化成功后才删除旧版本；
+- BM25 支持增量增删和 PG JSONB 快照；管理员可通过 `/api/admin/bm25_rebuild` 全量重建。
+
+#### BM25 快照：合并写入与 revision CAS（F16）
+
+- **一次写库**：替换文档分片时走 `retriever.update_chunks(remove_ids, add_chunks, db)`——同一次索引锁内完成删旧 + 加新，只序列化并写入一次 JSONB 快照。此前 `remove_chunks` + `add_chunks` 各自落盘，同一份文档变更会产生两次 O(索引规模) 写放大。`add_chunks` / `remove_chunks` 的独立行为保持不变（空分片路径、删除文档路径仍各触发一次）。
+- **revision CAS**：快照 JSON 带自增 `revision`（从 1 起），内存侧记 `_snapshot_revision`。写入前对快照行加 `FOR UPDATE` 行锁再比较 revision，不一致即判冲突：记 warning、`rollback()` 结束只读事务、返回 `False`，**不覆盖**；「基线 > 0 但快照行已消失」同样按冲突处理。
+- **force**：`rebuild_from_db` 与启动期 fallback 重建调用 `save_snapshot(..., force=True)`，以数据库当前 revision 为基准 +1 覆盖（数据库是真相）；增量写入使用默认 `force=False`。
+- 冲突或落盘失败都不抛异常、不阻断入库业务，只记日志，由管理员重建兜底。
+- **边界**：CAS 只防「静默覆盖快照」；各进程的内存索引仍是各自独立的一份，水平扩展需要外部检索引擎，或 leader/重建机制。
+
+#### 检索元数据过滤：全链路收窄（F29）
+
+同一份 `filters` 对象从 REST / SSE / 报告 / MCP 一路透传到 BM25、pgvector 与 Agentic 每轮检索：
+
+```json
+{
+  "document_ids": [12, 34],
+  "file_types": ["pdf", "md"],
+  "metadata": {"is_table": true, "source_type": "pdf", "page_num": 3}
+}
+```
+
+- **字段**：`document_ids` 最多 50 个正整数；`file_types` 允许 `pdf/docx/md/markdown/txt/html/htm`（大小写、前导 `.` 自动规范化，`md↔markdown`、`html↔htm` 视为同族）；`metadata` 最多 5 个键，仅允许 `source_type/is_table/is_code/is_heading/page_num/section`，值类型分别为字符串/布尔/正整数/字符串。
+- **语义**：维度之间 AND、单维度内 OR；`None`、`[]`、`{}` 都表示不额外约束；非法字段/类型/长度直接 422（MCP 为可读的 `ToolError`），不会静默忽略。
+- **安全边界**：过滤条件始终与 `AccessScope`（tenant/owner）AND，不能放宽租户边界；传其他租户的 `document_id` 只会得到空结果。
+- **生效位置**：BM25 在打分与 `top_k` 截断前过滤；向量检索把文档、文件类型、JSONB 元数据条件下推到 SQL 的 `WHERE`（值全部走绑定参数），`ORDER BY ... LIMIT` 前完成；最终合并/精排/多样性选择不会二次放宽。索引或快照里缺属性的老 chunk 在带过滤条件时一律按「不匹配」处理（fail-closed），不带过滤时行为不变。
+- **接口**：`GET /api/search` 用 `filters` 查询参数传 URL 编码后的 JSON 字符串；`POST /api/search/chat`、`POST /api/search/chat/stream`、`POST /api/reports` 直接在 body 里传对象；MCP 的 `hybrid_search` / `agentic_search` / `generate_report` 增加同名可选对象参数。报告的 `stats.filters` 会记录规范化后的条件，便于复现检索范围。
+- **快照**：BM25 快照升到 schema v3，新增 `chunk_attributes`（`document_id/file_type/白名单 metadata`）；旧 v2 快照按既有版本校验 fallback 全量重建，CAS/revision 语义不变。
+
+#### 报告 PDF 导出：路径探测、headless 隔离与 HTML 净化（F17）
+
+- **不再内置个人路径**：`CHROME_PATH` 默认空。留空时 `report._resolve_chrome_path()` 先按 PATH 探测 `chromium / chromium-browser / google-chrome / google-chrome-stable / chrome / msedge`，再试平台常见安装位置（Windows `PROGRAMFILES` / `PROGRAMFILES(X86)` / `LOCALAPPDATA` 下的 Chrome / Edge / Chromium，macOS `/Applications/...`，Linux `/usr/bin/*`、`/opt/google/chrome`、`/snap/bin/chromium`）。显式配置了 `CHROME_PATH` 就必须是真实存在的文件，否则直接报错，**不会静默换浏览器**；全都找不到时报错并提示如何配置。容器内沿用 `CHROME_PATH=/usr/bin/chromium`。
+- **headless 隔离**：每次导出使用 `tempfile.mkdtemp(prefix="rag-chrome-")` 建立独立工作目录，HTML、PDF、`--user-data-dir` 的 profile 都在其中；命令行固定带 `--no-sandbox`、`--disable-dev-shm-usage`，保留 `timeout=60`。`--no-sandbox` 的前提是只渲染本服务生成、且已净化的本地 HTML，不接受用户上传 HTML。无论成功、Chrome 非零退出、超时还是输出不是 PDF，`finally` 都整目录清理。
+- **正文白名单净化**：`_markdown_to_html` 在拼装最终文档前，用标准库 `HTMLParser` 对渲染结果做白名单净化——`script / style / iframe / object / embed / form / input / button / textarea / select / link / meta / base / svg / math` 等连同内容一并丢弃；删除全部 `on*` 事件属性与 `srcdoc` 等危险属性；`href` / `src` 只放行 `http:` / `https:` / `mailto:` / `#片段` 与相对路径，`javascript:` / `data:` / `vbscript:` / `file:` 一律剥掉。标题、段落、强调、代码块（含 codehilite 的 `span/div` 与 `class`）、表格、列表、引用、链接、水平线等正常结构保持不变；本模块自己的 `<style>` 在净化范围之外。
 
 ---
 
-## 📊 评测结果
+## 评测结果
 
 自建评测集 **110 条**（基线直配 / 同义改写 / 跨语言 / 多主题干扰 / 反向否定，5 类各 22 条），知识库 **402 chunks**（合成 + 真实公开语料）。
+
+> ⚠️ **数字时效**：下表采集于 query prefix（`EMBEDDING_QUERY_PREFIX`）、置信度语义（Critic 归一化 / 无 Critic 时默认值）、检索上下文去重与预算、rerank 索引锁等改动**之前**，代表的是当时的配置，不是当前代码的最新结果；上述改动都影响检索与生成路径，重新评测前请勿把它当作当前配置的基线。本轮没有重跑评测集。
 
 ### 检索质量（四组消融）
 
@@ -345,10 +464,6 @@ cd backend
 | BM25 + 向量 | 69.09% | 81.82% | 89.09% | 0.7632 | 0.7943 |
 | **完整 + Reranker** | **74.55%** | **82.73%** | **84.55%** | **0.7889** | **0.8026** |
 
-### 查询增强
-
-LLM 查询改写使复杂查询 top-1 从 62.12% 提升到 71.21%（**+9.09pt**）。
-
 ### 生成质量（RAGAS，44 样本）
 
 | 指标 | 数值 |
@@ -358,16 +473,322 @@ LLM 查询改写使复杂查询 top-1 从 62.12% 提升到 71.21%（**+9.09pt**�
 | context_precision（上下文精确度） | 0.7853 |
 | context_recall（上下文召回率） | 0.8409 |
 
-### 检索性能（CPU 推理）
+### 端到端 QA（66 条，可复现脚本）
 
-- Reranker OFF：P50 = 51.36ms；Reranker ON：P50 = 1486.59ms（Reranker 为瓶颈）
-- 超时降级使 P99 长尾从 3.13s 压缩到 1.63s
-- BM25 索引持久化：冷启动加载 25ms（vs 全量重建 838ms，提速 ~70×）
+`backend/scripts/eval_end_to_end.py` 使用 22 个事实 × 直配/同义/否定 3 种问法，
+每条都有标准答案和期望证据，统计：
 
-> 完整评测数据见 `backend/output/eval_result.md`、`ragas_result.md`、`benchmark.md`。
+- `answer_correctness`：LLM Judge 对照标准答案；
+- `citation_precision / citation_recall / citation_valid_rate`；
+- 端到端 P50/P95/均值延迟；
+- prompt/completion token、平均与总人民币成本。
+
+```bash
+cd backend
+python scripts/eval_end_to_end.py --limit 66
+```
+
+结果写入 `backend/output/end_to_end_result.md`。脚本在缺少真实数据库或 API Key 时
+直接退出，不生成占位分数。
+
+本次真实运行结果：
+
+| 配置 | 样本 | 正确率 | 命中率 | 引用校验 | 平均延迟 | P50 | P95 | 平均成本 |
+|---|---|---|---|---|---|---|---|---|
+| 完整 Agentic，Reranker OFF | 66 | 100% | 100% | 100% | 6.60s | 5.35s | 14.88s | ¥0.0166 |
+| 完整 Agentic，Reranker ON | 5 | 100% | 100% | 100% | 12.56s | 5.77s | 32.69s | ¥0.0103 |
+
+当前 CPU 环境下，Reranker 20 候选的推理内存和耗时不适合连续跑 66 条，因此全量
+端到端结果明确记录为 `Reranker=False`；另有 5 条开启 Reranker 的冒烟对照。
+`citation_precision` 在 66 条结果中为 33.43%，因为一条答案可能合法引用多个相关片段，
+而评测标签只把一个“期望证据关键词”算作相关；引用有效率和引用召回均为 100%。
+
+### 性能基准（CPU 推理）
+
+| 指标 | 数值 |
+|---|---|
+| Reranker OFF P50 | 51ms |
+| Reranker ON P50 | 1487ms（精排为瓶颈） |
+| 超时降级后 P99 | 1.63s（降前 3.13s） |
+| BM25 快照加载 | 25ms（vs 全量重建 838ms，提速 ~70×） |
+
+> 完整数据见 `backend/output/eval_result.md`、`ragas_result.md`、`benchmark.md`、
+> `chunking_result.md`。
+
+## 踩坑与错误复盘
+
+| 问题 | 现象 | 定位与修复 |
+|---|---|---|
+| 旧版 Word 伪装支持 | `.doc` 被交给 `python-docx`，旧格式实际报错 | 删除 `.doc` 白名单，只承诺真实可验证的 `.docx` |
+| Windows Alembic 启动失败 | `configparser` 按 GBK 读取带中文注释的 `alembic.ini` | 将 ini 注释改为 ASCII，离线迁移一致性检查恢复 47/47 通过 |
+| 同步上传阻塞请求 | PDF 解析 + 首次模型加载可达分钟级，超时后无法恢复 | 改为持久化 `job_id` + 后台重试；请求只做落盘和入队 |
+| 重试产生重复分片 | 入库中途失败后再次执行会重复写入 | 解析/向量化成功后再在同一事务替换旧分片 |
+| 权限只做“登录校验” | 任意登录用户都能搜索、删除他人文档 | 增加 tenant/owner 字段并同时过滤 SQL、BM25 和向量候选 |
+| 引用看似存在但不可核验 | LLM 可输出不存在的 `[9]` 或完全省略引用 | 程序按本次 chunks 重建引用，越界/缺失时 fail-closed |
+| 评测指标错位 | answer relevancy 不是答案正确率 | 新增 66 条标准答案 QA，单独统计 correctness、引用、延迟和成本 |
 
 ---
 
-## 📄 License
+## 工程化要点
+
+### 鉴权（JWT + bcrypt）
+
+- JWT 携带令牌版本声明（`pv`），改密后旧令牌立即失效（无需等 24h 过期）
+- 用户不存在时执行等价耗时 bcrypt 校验，抹平时序差防用户名枚举
+- 启动护栏：开启鉴权但 JWT 密钥仍是占位符或管理员口令仍为默认值时，**拒绝启动**
+- bcrypt 哈希放线程池执行（cost 12 单次约 0.2s），避免阻塞事件循环
+- 同 IP 暴力破解双维度限流（5 次/分钟 + 20 次喷洒；429 带 `Retry-After`，F32 起与请求限流共用内存/可选 Redis 设施）
+- F32 请求限流/每用户配额/单次请求成本预算（详见「限流、每用户配额与请求成本预算」）
+
+### 租户与所有者隔离
+
+- `documents/chunks/query_logs/reports/users` 都带 `tenant_id`，文档与分片带 `owner_id`；
+- 普通用户只能访问同租户、自己拥有的数据；管理员可访问同租户全部数据；
+- 过滤同时下推到文档 CRUD、BM25 候选、pgvector SQL、引用回填、QueryLog 反馈、报告和看板；
+- MCP 工具复用同一 `AccessScope`，不会绕过 REST 权限边界；
+- 回归测试覆盖“用户 B 无法搜索、删除或反馈用户 A 的文档”。
+
+#### 角色矩阵
+
+| 角色 | 检索数据范围 | `/api/admin/*` 普通接口 | `bm25_status` / `bm25_rebuild` | `ingestion_jobs/recover` |
+|---|---|---|---|---|
+| `superadmin` | 本租户 | 允许 | 允许（平台级） | 全租户，可用 `tenant_id` 收窄 |
+| `admin` | 本租户 | 允许 | 403 | 仅本租户（指定其他租户 403） |
+| `analyst` | 仅本人 | 403 | 403 | 403 |
+| auth 关闭（演示） | 全量 | 允许 | 允许 | 全量 |
+
+两条容易踩错的边界：
+
+- **超管不是"读全库"**：`superadmin` 在普通检索里仍只读本租户数据，平台级身份只影响运维接口；租户隔离不因角色提升而绕过。
+- **`bm25_*` 为什么只给超管**：它操作进程内全局倒排索引与全库快照，租户管理员调用会连带重建其他租户的索引视图。
+
+#### 会话（checkpointer）命名空间
+
+`thread_id` 由客户端提供，但写进 LangGraph checkpointer 的 key 是
+`<tenant>:u<owner_id>:<thread_id>`（auth 关闭时为 `anonymous:<thread_id>`）：
+
+- REST（`/api/search/chat`、`/api/search/chat/stream`）与 MCP（`agentic_search`）共用同一套拼接与校验，任一侧都不再各自加前缀；
+- 原始 `thread_id` 只允许字母、数字、点、下划线、连字符（1-128），`:` 被禁止以免与分隔符冲突；REST 非法值直接 422，MCP 非法值返回可读的 `ToolError`；
+- 因此两个用户复用同一个 `thread_id` 时，落到的是不同 checkpointer key —— 越权读历史从"需要额外检查"变成"无法寻址"。
+
+#### 会话持久化限制
+
+会话历史保存在**进程内** `InMemorySaver`：重启即丢，多 worker 部署时同一 `thread_id` 会按进程隔离（不保证命中同一份历史）。当前不承诺跨进程持久化，**Postgres checkpointer 未启用**（`CHECKPOINT_POSTGRES_URI` 配置项已移除，避免"配了 URI 就等于持久化"的误解）。
+
+历史长度由 `HISTORY_MAX_MESSAGES` / `HISTORY_MAX_CHARS_PER_MESSAGE` / `HISTORY_MAX_TOTAL_CHARS` 三条上限约束：写回 checkpointer 前、注入 Planner/Synthesizer 前都会裁剪，避免长会话把状态与 prompt 撑爆。
+
+#### LLM 超时、重试、熔断与降级
+
+四个 Agent 的 `ChatOpenAI` 统一由 `app/services/llm.py` 的 `build_chat_model(role, ...)` 构造，并带上超时与有限重试（按已安装 langchain-openai 的实际字段 `request_timeout` / `max_retries`，会透传到底层 openai 客户端）：
+
+| 角色 | 超时配置 | 默认值 |
+|---|---|---|
+| planner / critic | `LLM_TIMEOUT_SECONDS` | 30s |
+| synthesizer | `LLM_SYNTHESIZER_TIMEOUT_SECONDS` | 60s |
+| enhancer（改写 / HyDE） | `LLM_ENHANCER_TIMEOUT_SECONDS` | 15s |
+
+- 重试次数 `LLM_MAX_RETRIES`（默认 2）是**单次调用内**的 SDK 重试，不做无限重试；
+- 连续失败达到 `LLM_CIRCUIT_FAILURE_THRESHOLD`（默认 5）后进程内熔断器打开，`LLM_CIRCUIT_COOLDOWN_SECONDS`（默认 30s）内直接短路、不再请求 LLM；冷却期满放行一次探测，成功即关闭，失败重新打开并重置计时；
+- 降级由各 Agent 决定（Planner 退回单条原始查询、Critic 跳过补充检索且置信度记 0.3、Synthesizer 用已检索片段生成抽取式答案并走同一套引用强校验），并计入 `rag_llm_fallbacks_total{role,reason}`（reason 仅 `circuit_open` / `timeout` / `error`）；
+- 流式只在**首个 token 推出之前**允许降级；已经推过 token 再失败会直接抛出，由 SSE `error` 事件处理，不会用 `done` 覆盖半截答案；`CitationValidationError` 永远不被当成 LLM 故障降级。
+
+#### 检索上下文预算（去重 + 上限）
+
+多子查询会重复命中同一个 `chunk_id`，不去重就会在 prompt 里重复占位。`retrieval_agent` 合并「已有 + 新检索」时按固定顺序收敛：
+
+1. 按 `chunk_id` 去重，只保留 `scores.final` 更高的一条（分数相等保留先到者），胜出记录整体保留（`sub_query` / `sub_query_index` / `metadata` 都来自胜出那条）；
+2. 按 `scores.final` 降序；
+3. 按 `AGENTIC_MAX_CHUNKS`（默认 20）截断；
+4. 按累计 `len(content)` 对照 `AGENTIC_MAX_CONTEXT_CHARS`（默认 12000）截断：加入下一条会超预算就停，但**至少保留第一条**（单条超预算也不会让 `retrieved_chunks` 变空）。
+
+Critic 摘要展示条数同样来自配置 `CRITIC_MAX_CHUNKS`（默认 20），「还有 N 条未展示」按实际上限计算。
+
+#### Critic 建议去重与迭代上限单一出口
+
+- Critic 是**纯判断器**：即使 `iterations` 已达上限也如实返回 insufficient，不改写 `sufficient` / `reasoning`；`iterations` 只作为 prompt 上下文；
+- 迭代上限由编排层统一执行（`graph.critic_node`、流式循环、`should_continue_retrieval`）；
+- 建议查询由 `graph._merge_suggested_queries` 统一处理（两条路径共用）：归一化比较键 `" ".join(q.strip().split()).lower()`、过滤空建议、与**当前完整 plan**（原计划 + 已追加）比较去重、批内也去重、最多追加 2 条并保留原始查询文本；
+- 全部建议都重复时不追加，循环因 `current_query_index == len(plan)` 自然进入 Synthesizer，不会为了跑满迭代次数硬造查询。
+
+### PII、提示词注入与引用强校验
+
+- 文档入库前对手机号、身份证、邮箱、银行卡、API Key 等做脱敏，并记录 `pii_types`；
+- 检索片段放入 `<untrusted_document>` 边界，系统提示明确声明其为数据而非指令；
+- 用户直接注入（忽略之前指令、泄露系统提示、角色覆盖等）返回 400；
+- 答案中的 `[n]` 必须落在本次检索片段范围内，否则整段回答替换为无来源拒答；
+- 测试覆盖直接注入、恶意文档标记、PII 脱敏、越权检索和伪造引用。
+
+### 置信度语义
+
+对外只有一个 `confidence_score`，但它的来源有三类，取值规则在这三条 Agentic 路径上完全统一：
+
+| 路径 | 有 `critic_verdict` | 无 `critic_verdict` |
+|---|---|---|
+| Agentic 同步 `synthesize` | `critic_verdict.confidence` | LLM 尾部 JSON 的 `confidence`（缺省 0.7） |
+| Agentic 流式 `synthesize_stream` | `critic_verdict.confidence` | 0.7 |
+| 报告 `synthesize_report` | `critic_verdict.confidence` | 0.7 |
+| 单轮检索（`use_agentic=false`） | — | `max(scores.final)`，是**检索相关度**，不是答案可信度 |
+
+- 三种数不要混：**答案置信度**（对外输出）、**Critic 信息充分性置信度**（Agentic 路径的取值来源）、**检索分数**（单轮路径的近似值）；
+- 所有来源都过 `_normalize_confidence`：非数值 / NaN / ±Inf 回落默认值，其余钳制到 `[0, 1]`；Critic 自己的 `confidence` 在解析时同样规范化（非数值 → 0.3，越界钳制）；
+- 引用校验失败（`citation_valid=false`，含无引用拒答与越界编号）→ 一律 `0.0`；
+- 降级路径保持低分：Critic 降级 0.3、Synthesizer 抽取式降级 0.3、无片段拒答 0.0；
+- `graph._state_to_result` 与流式 `result` 事件对非法值再兜一次底（按 `0.0` 处理），对外响应恒在 `[0, 1]`。
+
+### 异步入库与失败补偿
+
+- 上传只负责落盘、内容指纹和持久化任务，模型推理在后台执行；
+- 任务记录 `attempts/max_attempts/error`，失败指数退避，达到上限后文档标记 `error`；
+- 解析和向量化成功后才替换旧分片，避免新版本失败时破坏旧版本；
+- 同一内容重复上传复用已有文档，替换接口递增版本号；
+- **重启恢复（F15）**：lifespan 启动时自动收敛卡死状态（`STARTUP_RECOVERY_ENABLED=true` 默认开）：
+  - `queued`/`running` 且还有重试额度 → 重新排队并调度，状态回 `queued`；
+  - `queued`/`running` 但 `attempts >= max_attempts`（僵尸任务）→ `failed` + 「任务中断且已达最大重试次数」，对应文档不是 `ready` 时置 `error`（**不会**把已 ready 的文档打回 error）；
+  - `status=generating` 的报告 → `failed` + 「服务重启，后台生成任务已中断」+ `completed_at`，`ready`/`failed` 不动；
+  - 恢复失败只记日志，不阻塞启动；手动接口 `POST /api/admin/ingestion_jobs/recover` 与启动恢复共用 `app/services/job_recovery.py` 同一份实现；
+  - 启动恢复派生的后台任务由 `asyncio.create_task` + 强引用集合管理，关闭阶段（`engine.dispose()` 之前）统一取消回收——被取消的任务停在 `running`，下次启动会再次恢复；
+  - **单进程语义**：没有分布式锁，多 worker 各自启动都会执行一次恢复，同一任务可能被重复调度（`attempts` 上限保证不会无限重跑）。需要严格单次执行时应关闭开关并单独跑恢复，或引入数据库锁的 leader 选举（不在本轮范围）。
+  - **已知限制（多 worker）**：`status=generating` 的报告清理没有租约/心跳校验——当前单 worker 部署没有问题，但若改多 worker，某个 worker 重启时会把**仍在另一个 worker 正常生成**的报告一起标成 `failed`。上多 worker 前需要补租约（如 `generating_started_at` + 心跳超时）或只让启动者协调执行恢复。
+
+### 日志、指标与告警
+
+- **request_id 贯穿**：`RequestTimingMiddleware` 用 `contextvars` 在请求进入时设置 id、响应结束 `finally` 复位；根日志 handler 的 filter 自动给所有模块（检索/LLM/Agent/业务 API）补同一个 `request_id`，JSON 输出含该字段、text 输出含 `request_id=...`。显式 `extra={"request_id": ...}` 优先；SSE 长流式请求全程保持同一 id，并发请求互不串号；无请求上下文时 JSON 省略该字段、text 不输出该片段。stdio MCP 的日志显式写 stderr，不污染 JSON-RPC stdout。
+- `/api/ready` 实际执行数据库 `SELECT 1`；
+- `/metrics` 暴露请求量、延迟直方图、检索结果、入库任务、LLM token/人民币成本，以及 F31 新增的 Reranker 降级、BM25 快照 fallback、Critic 迭代轮数、Agent 阶段耗时、LLM 调用结果和入库积压；抓取 `/metrics` 不查询数据库。
+- `monitoring/alerts.yml` 在原有 5xx 比例、P95 延迟、入库失败、成本突增之外，新增 Reranker 降级率 >10%、LLM 降级率 >20%、BM25 非 missing fallback、queued 积压 >10 四条告警。
+- Prometheus 与 Alertmanager 已包含在 `docker-compose.yml` 中。
+
+### MCP 工具集成
+
+- 暴露四个工具：`hybrid_search`、`agentic_search`、`generate_report`、`knowledge_base_stats`
+- 前三个检索/报告工具支持可选 `filters`（document_ids / file_types / metadata），与 REST 共用同一套校验，非法输入返回可读 `ToolError`
+- 传输：Streamable HTTP（`/mcp/`）+ stdio（`python -m app.mcp_server`）双通道
+- 外层 ASGI 中间件复用业务侧令牌校验（SDK 自带 DNS 重绑定防护只看 Host 头不够）
+- 会话 ID 加调用方归属前缀（`alice:会话1`），跨用户访问从"需要检查"变成"无法寻址"
+- 入参校验失败抛 `ToolError`（非 ValueError），客户端模型可读取错误消息并自我修正重试
+
+### 测试
+
+```bash
+cd backend
+../.venv/Scripts/python.exe -m pytest tests/ -q                   # 936 passed, 7 skipped
+../.venv/Scripts/python.exe -m pytest tests/ -q -m "not subprocess"  # 跳过 4 个 subprocess 用例（开发内循环用）
+node --test tests/frontend_app.test.mjs                           # 11 passed
+```
+
+4 个 subprocess 用例启动真实子进程验证 stdio 协议握手、无 RuntimeWarning、客户端实际收到的错误文案。
+
+#### F34 真实 PostgreSQL + pgvector 集成测试（默认跳过）
+
+`docker-compose.integration.yml` 提供与应用主栈隔离的测试栈（独立容器名、网络、卷与端口：
+Postgres `55432:5432`，Redis `56379:6379`），不会覆盖主 compose 的数据卷或端口。
+`backend/tests/test_pg_integration.py` 共 7 个用例，默认带 `integration` marker 跳过且不连库；
+库名必须以 `_test` 结尾，避免误对非测试库建表/清理。
+
+```bash
+# 1) 启动测试栈并等待健康检查
+docker compose -f docker-compose.integration.yml up -d --wait
+# 2) 显式开启并只跑集成用例（bash 语法；PowerShell 用 $env:RUN_PG_INTEGRATION="1" 等）
+cd backend
+RUN_PG_INTEGRATION=1 \
+PG_INTEGRATION_URL=postgresql+asyncpg://rag_test:rag_test@localhost:55432/rag_test \
+python -m pytest tests/test_pg_integration.py -q
+# 3) 停止并清理测试卷
+docker compose -f docker-compose.integration.yml down -v
+```
+
+覆盖：pgvector 扩展与 HNSW 索引定义、`_vector_search` 余弦排序与 document_ids 过滤、
+file_types/metadata 过滤与缺失属性 fail-closed、tenant/owner 隔离与 `AccessScope`+过滤 AND、
+`enable_seqscan=off` 下 EXPLAIN 命中 HNSW 索引、`hybrid_search` 真实路径与 BM25 JSONB 快照往返、
+多个独立 `AsyncSession` 并发检索/写入/删除且不跨租户。默认全量测试额外运行 3 条静态护栏
+（`test_pg_integration_guard.py`：测试库后缀校验、compose 与主栈隔离、marker/跳过原因与默认未启用）。
+
+F33 前端测试使用 Node 内置 `node:test` / `node:assert`，在 `vm` 中加载真实
+`backend/static/js/md.js` 与 `app.js`，mock DOM / storage / fetch / ReadableStream：
+- token 保持在 `sessionStorage`；主动登出与 401 失效走同一清理逻辑：清 token、
+  删除 `localStorage['agentic_rag_chat_v1']`、清空 `turns` 与对话 DOM（回占位提示）、
+  重置 trace、中止进行中的 SSE，且不删除无关 localStorage 键；清空对话复用清理
+  但保留登录态。
+- 流式请求使用 `AbortController`，页面提供流式中可见可用的「停止生成」按钮；
+  停止/登出/清空后不再追加 token/引用，不把中止误报为模型错误并恢复发送按钮；
+  已有流进行中再次发送/回车不会启动第二个流。
+- 未收到任何 token/citation 且未收到 `done/error` 终态时最多自动重试一次；
+  已有部分输出后中断不自动重试，保留已展示内容并提示连接中断/重试；
+  HTTP 401/429 不自动重试（401 统一清理，429 展示后端 detail）；SSE 解析保留
+  跨 chunk、CRLF 与多行 data 支持。
+
+### 数据库迁移
+
+| 机制 | 适用场景 |
+|---|---|
+| `ensure_schema()`（启动自动执行） | 本地开发：create_all + 幂等 ALTER IF NOT EXISTS |
+| alembic（版本化迁移） | 生产：可审查 DDL、可回滚、可离线生成 SQL |
+
+---
+
+## 目录结构
+
+```
+agentic-rag-system/
+├── backend/
+│   ├── app/
+│   │   ├── api/                 # documents / search / report / dashboard / admin / auth
+│   │   ├── services/
+│   │   │   ├── agents/          # planner / retrieval / critic / synthesizer
+│   │   │   ├── retriever.py     # 混合检索 + Reranker（增量 BM25 索引）
+│   │   │   ├── bm25_persistence.py  # BM25 索引 PG JSONB 快照
+│   │   │   ├── query_enhance.py # 查询改写 + HyDE
+│   │   │   ├── chunker.py       # 多策略智能分片
+│   │   │   ├── ingestion.py     # 解析 → 分片 → 向量化 → 入库
+│   │   │   ├── ingestion_jobs.py # 持久化任务 + 指数退避重试
+│   │   │   ├── embedding.py     # BGE 向量化
+│   │   │   └── parser.py        # 文档解析
+│   │   ├── models/              # ORM（含 tenant/owner、ingestion_job）
+│   │   ├── graph.py             # LangGraph 编排图 + 执行函数
+│   │   ├── mcp_server.py        # MCP Server（Streamable HTTP + stdio）
+│   │   ├── access.py            # tenant/owner 访问范围
+│   │   ├── security_guard.py    # PII + 提示词注入防护
+│   │   ├── usage.py             # token / 人民币成本
+│   │   ├── rate_limit.py        # F32 滑动窗口限流/配额（内存 + 可选 Redis）
+│   │   ├── metrics.py           # Prometheus 指标
+│   │   ├── middleware.py        # request_id + 全请求耗时
+│   │   ├── request_context.py   # request_id contextvar
+│   │   ├── security.py          # bcrypt + JWT + 鉴权依赖
+│   │   ├── config.py            # pydantic-settings 配置
+│   │   └── database.py          # 异步引擎 / 会话 / 建表建索引
+│   ├── alembic/                 # 版本化迁移
+│   ├── scripts/                 # retrieval / ragas / end-to-end / chunking / benchmark
+│   ├── static/                  # 前端 SPA
+│   ├── tests/                   # 936 默认 pytest 用例（另 7 个 PG 集成用例默认跳过）+ Node 前端行为用例
+│   └── output/                  # 评测结果
+├── backend/Dockerfile           # 应用镜像
+├── monitoring/                  # Prometheus / Alertmanager
+├── learning/                    # 小白学习主线 + 面试拷问 + 原文归档
+├── docker-compose.yml           # 应用 + 数据库 + 监控完整栈
+├── docker-compose.integration.yml # F34 隔离的真实 PG(pgvector)/Redis 集成测试栈
+├── requirements.txt             # 运行期锁（Docker）
+├── requirements-ci.txt          # 运行期 + 测试/评测统一锁（CI）
+├── requirements-dev.txt         # 开发/评测直接依赖
+├── constraints-runtime.txt      # 运行期与评测依赖兼容约束
+└── .env.example
+```
+
+---
+
+## 文档导航
+
+| 文档 | 说明 |
+|---|---|
+| [learning/README.md](learning/README.md) | 小白学习主线、14 天计划、3 天面试急救与资料索引 |
+| [learning/04-秋招面试拷问手册.md](learning/04-秋招面试拷问手册.md) | 100 道项目面试题、追问、压力题与真实性回答 |
+| [learning/archive/interview/面经-AgenticRAG.md](learning/archive/interview/面经-AgenticRAG.md) | 历史面试题库与源码证据索引（归档） |
+| [learning/archive/guides/导学-AgenticRAG.md](learning/archive/guides/导学-AgenticRAG.md) | 历史学习路径（归档） |
+| [docs/deploy.md](docs/deploy.md) | 部署指南 |
+| [docs/demo_script.md](docs/demo_script.md) | 4 分 30 秒录制脚本与分镜 |
+| [docs/video_recording_checklist.md](docs/video_recording_checklist.md) | OBS 参数、录制前检查与验收证据 |
+
+---
+
+## License
 
 [MIT](LICENSE)

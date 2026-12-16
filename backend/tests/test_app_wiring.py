@@ -43,6 +43,16 @@ class TestMiddlewareOrder:
         assert stack[0] is CORSMiddleware
         assert stack[1] is RequestTimingMiddleware
 
+    def test_request_id_header_is_present(self, client):
+        response = client.get("/api/health")
+        assert response.headers.get("x-request-id")
+
+    def test_prometheus_metrics_endpoint(self, client):
+        response = client.get("/metrics")
+        assert response.status_code == 200
+        assert "text/plain" in response.headers["content-type"]
+        assert "# HELP" in response.text
+
 
 class TestLifespanWiring:
     """lifespan 守门用例：真正进入并退出一次。

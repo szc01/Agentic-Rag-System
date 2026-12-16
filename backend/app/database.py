@@ -88,3 +88,48 @@ async def ensure_schema() -> None:
         await conn.execute(text(
             "ALTER TABLE users ALTER COLUMN role SET DEFAULT 'analyst'"
         ))
+        # ── tenant/owner isolation + idempotent ingestion ──────────────
+        for statement in (
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS tenant_id VARCHAR(64) NOT NULL DEFAULT 'default'",
+            "ALTER TABLE documents ADD COLUMN IF NOT EXISTS tenant_id VARCHAR(64) NOT NULL DEFAULT 'default'",
+            "ALTER TABLE documents ADD COLUMN IF NOT EXISTS owner_id INTEGER",
+            "ALTER TABLE documents ADD COLUMN IF NOT EXISTS content_hash VARCHAR(64) NOT NULL DEFAULT ''",
+            "ALTER TABLE documents ADD COLUMN IF NOT EXISTS version INTEGER NOT NULL DEFAULT 1",
+            "ALTER TABLE chunks ADD COLUMN IF NOT EXISTS tenant_id VARCHAR(64) NOT NULL DEFAULT 'default'",
+            "ALTER TABLE chunks ADD COLUMN IF NOT EXISTS owner_id INTEGER",
+            "ALTER TABLE query_logs ADD COLUMN IF NOT EXISTS tenant_id VARCHAR(64) NOT NULL DEFAULT 'default'",
+            "ALTER TABLE query_logs ADD COLUMN IF NOT EXISTS owner_id INTEGER",
+            "ALTER TABLE query_logs ADD COLUMN IF NOT EXISTS prompt_tokens INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE query_logs ADD COLUMN IF NOT EXISTS completion_tokens INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE query_logs ADD COLUMN IF NOT EXISTS estimated_cost_cny DOUBLE PRECISION NOT NULL DEFAULT 0",
+            "ALTER TABLE reports ADD COLUMN IF NOT EXISTS tenant_id VARCHAR(64) NOT NULL DEFAULT 'default'",
+            "ALTER TABLE reports ADD COLUMN IF NOT EXISTS owner_id INTEGER",
+            "CREATE TABLE IF NOT EXISTS ingestion_jobs ("
+            " id SERIAL PRIMARY KEY,"
+            " document_id INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,"
+            " status VARCHAR(20) NOT NULL DEFAULT 'queued',"
+            " attempts INTEGER NOT NULL DEFAULT 0,"
+            " max_attempts INTEGER NOT NULL DEFAULT 3,"
+            " error TEXT,"
+            " created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,"
+            " updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP"
+            ")",
+            "CREATE INDEX IF NOT EXISTS ix_users_tenant_id ON users(tenant_id)",
+            "CREATE INDEX IF NOT EXISTS ix_documents_tenant_id ON documents(tenant_id)",
+            "CREATE INDEX IF NOT EXISTS ix_documents_owner_id ON documents(owner_id)",
+            "CREATE INDEX IF NOT EXISTS ix_documents_content_hash ON documents(content_hash)",
+            "CREATE INDEX IF NOT EXISTS ix_chunks_tenant_id ON chunks(tenant_id)",
+            "CREATE INDEX IF NOT EXISTS ix_chunks_owner_id ON chunks(owner_id)",
+            "CREATE INDEX IF NOT EXISTS ix_query_logs_tenant_id ON query_logs(tenant_id)",
+            "CREATE INDEX IF NOT EXISTS ix_query_logs_owner_id ON query_logs(owner_id)",
+            "CREATE INDEX IF NOT EXISTS ix_reports_tenant_id ON reports(tenant_id)",
+            "CREATE INDEX IF NOT EXISTS ix_reports_owner_id ON reports(owner_id)",
+            "CREATE INDEX IF NOT EXISTS ix_ingestion_jobs_document_id ON ingestion_jobs(document_id)",
+            "CREATE INDEX IF NOT EXISTS ix_ingestion_jobs_status ON ingestion_jobs(status)",
+        ):
+            await conn.execute(text(statement))
+        await conn.execute(text(
+            "UPDATE chunks c SET tenant_id = d.tenant_id, owner_id = d.owner_id "
+            "FROM documents d WHERE c.document_id = d.id "
+            "AND (c.tenant_id = 'default' OR c.owner_id IS NULL)"
+        ))

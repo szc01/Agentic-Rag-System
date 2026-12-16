@@ -8,7 +8,6 @@ import asyncio
 import logging
 import re
 
-import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from starlette.responses import StreamingResponse

@@ -29,19 +29,25 @@ uvicorn 的 `import_from_string` 走的是 `importlib.import_module` + `getattr`
 `create_app()`；`app` 这个模块属性始终是「首次访问时构造并缓存的单例」。
 """
 import sys
+import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Optional
 
-from fastapi import Depends, FastAPI
+from fastapi import Depends, FastAPI, Request
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
+from sqlalchemy import text
 
 from app.config import settings
 from app.database import AsyncSessionLocal, engine, ensure_schema
 from app.middleware import RequestTimingMiddleware
+from app.logging_config import configure_logging
 from app.security import get_current_user, require_admin
+from app.security_guard import PromptInjectionError
+
+logger = logging.getLogger(__name__)
 
 # 纯静态前端目录（backend/static/）
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
@@ -55,7 +61,8 @@ MCPAuthMiddleware = None
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """应用生命周期：建表 + 种子管理员 + MCP session manager 初始化，关闭时释放。"""
+    """应用生命周期：建表 + 种子管理员 + 后台任务恢复 + MCP session manager 初始化，关闭时释放。"""
+    configure_logging()
     await ensure_schema()
 
     # 鉴权开启时：先过启动护栏（拒绝占位密钥/默认口令），再幂等创建默认管理员
@@ -65,6 +72,19 @@ async def lifespan(app: FastAPI):
         validate_security_settings()
         async with AsyncSessionLocal() as session:
             await ensure_admin_user(session)
+
+    # F15：进程被杀后，后台入库任务与报告会永远停在 queued/running/generating。
+    # 启动时收敛它们（僵尸任务 → failed，可恢复任务 → 重新排队并调度）。
+    # 恢复失败只记日志，不阻塞启动——否则一次脏数据就能让服务起不来。
+    if settings.startup_recovery_enabled:
+        try:
+            from app.services.job_recovery import run_startup_recovery
+
+            await run_startup_recovery()
+        except Exception:
+            logger.exception("启动恢复失败（不阻塞启动）")
+    else:
+        logger.info("启动恢复已关闭（STARTUP_RECOVERY_ENABLED=false）")
 
     # MCP 子应用是 Starlette mount，框架不会自动执行其 lifespan；
     # 这里手动进入（内部会初始化 session manager 的 task group，否则请求报
@@ -77,7 +97,15 @@ async def lifespan(app: FastAPI):
     else:
         yield
 
-    # 关闭：释放引擎
+    # 关闭：先取消启动恢复派生的后台任务（不等它们跑完，否则一次长入库会堵死退出），
+    # 再释放引擎。被取消的任务停在 running，下次启动会按同一套规则再次恢复。
+    try:
+        from app.services.job_recovery import cancel_background_tasks
+
+        await cancel_background_tasks()
+    except Exception:
+        logger.exception("回收启动恢复后台任务失败")
+
     await engine.dispose()
 
 
@@ -117,6 +145,11 @@ def create_app() -> FastAPI:
         version="1.1.0",
         lifespan=lifespan,
     )
+
+    @app.exception_handler(PromptInjectionError)
+    async def prompt_injection_handler(_request, exc: PromptInjectionError):
+        return JSONResponse(status_code=400, content={"detail": str(exc)})
+
     app.state.mcp_starlette_app = mcp_starlette_app
 
     # 先注册 Timing 再注册 CORS：add_middleware 是 insert(0)，后添加的位于最外层，
@@ -157,6 +190,31 @@ def create_app() -> FastAPI:
     @app.get("/api/health")
     async def health_check():
         return {"status": "ok", "version": "1.1.0"}
+
+    @app.get("/api/ready")
+    async def readiness_check():
+        try:
+            async with AsyncSessionLocal() as session:
+                await session.execute(text("SELECT 1"))
+        except Exception:
+            logger.exception("readiness database check failed")
+            return JSONResponse(
+                status_code=503,
+                content={"status": "not_ready", "database": "unavailable"},
+            )
+        return {"status": "ready", "database": "ok"}
+
+    @app.get("/metrics", include_in_schema=False)
+    async def prometheus_metrics(request: Request):
+        if not settings.metrics_enabled:
+            return JSONResponse(status_code=404, content={"detail": "metrics disabled"})
+        if settings.metrics_token and request.headers.get("x-metrics-token") != settings.metrics_token:
+            return JSONResponse(status_code=401, content={"detail": "invalid metrics token"})
+        try:
+            from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
+        except ImportError:
+            return JSONResponse(status_code=503, content={"detail": "prometheus-client not installed"})
+        return Response(content=generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
     # MCP Server 挂载（放最后，避免路径冲突）。挂的是包了一层 Bearer 鉴权的
     # mcp_mount_app。stdio 模式下 stdout 是 JSON-RPC 通道，因此启动信息一律走 stderr
