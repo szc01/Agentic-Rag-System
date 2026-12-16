@@ -1,11 +1,15 @@
-# 运行期直接依赖清单（F30）
+# 运行期直接依赖清单（F30 / R9-1）
 #
-# 生成锁定文件：
-#   uv pip compile requirements.in --python-version 3.10 --python-platform linux \
-#       --extra-index-url https://download.pytorch.org/whl/cpu \
+# 生成运行期锁：
+#   uv pip compile requirements.in --constraint constraints-runtime.txt \
+#       --python-version 3.11 --python-platform linux \
+#       --find-links https://download.pytorch.org/whl/cpu/ \
 #       --generate-hashes -o requirements.txt
 #
-# 目标运行环境：Linux x86_64 / CPython 3.10（Docker 与 CI 共用 requirements.txt）。
+# 目标运行环境：Linux x86_64 / CPython 3.11（Docker 与 CI 均按该版本口径；
+# Docker 安装 requirements.txt，CI 安装同源统一锁 requirements-ci.txt）。
+# constraints-runtime.txt 将 huggingface-hub 限制在 2.0 以下、fsspec 限制在 2026.6.0
+# 及以下，保证运行期锁与 datasets==5.0.1 等评测依赖可同时满足（R9-1）。
 # torch 固定为 PyTorch CPU 索引上的 +cpu 本地版本，镜像内必须满足 torch.version.cuda is None。
 
 # === Web 框架 ===

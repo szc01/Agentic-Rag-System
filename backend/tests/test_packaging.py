@@ -1,25 +1,37 @@
-"""F30：打包与部署静态回归测试（不依赖 Docker daemon / 网络）。
+"""F30/R9-1：打包与部署静态回归测试（不依赖 Docker daemon / 网络 / 真实安装）。
 
 覆盖：
   - requirements.txt 是完整精确锁（无 >= / ~= 等松散约束），直接依赖均在锁内；
   - 运行期不再包含已移除/仅评测使用的包；
+  - 运行期锁与 datasets / ragas / langchain-community 的依赖约束兼容；
+  - requirements-ci.txt 是与运行期锁同源的统一锁（运行期 + 测试/评测），全部带 hash；
   - requirements-dev.txt 精确版本；
+  - scripts/verify_locked_versions.py 能发现锁漂移与已安装版本被改写；
   - Dockerfile 固定基础镜像、多阶段、运行阶段无编译器、非 root、目录 chown；
   - .dockerignore 排除 .env/运行时数据/缓存；
-  - CI 与 Docker 共用 requirements.txt，并做 pip check 与 CPU torch 断言。
+  - CI 安装统一锁、断言运行期锁未被改写，并做 pip check 与 CPU torch 断言。
 """
 from __future__ import annotations
 
+import importlib.util
 import re
+from importlib.metadata import requires, version
 from pathlib import Path
 
+from packaging.markers import default_environment
+
 from packaging.requirements import Requirement
+from packaging.specifiers import SpecifierSet
 from packaging.utils import canonicalize_name
+from packaging.version import Version
 
 ROOT = Path(__file__).resolve().parents[2]
 REQUIREMENTS = ROOT / "requirements.txt"
 REQUIREMENTS_IN = ROOT / "requirements.in"
+REQUIREMENTS_CI = ROOT / "requirements-ci.txt"
 REQUIREMENTS_DEV = ROOT / "requirements-dev.txt"
+CONSTRAINTS_RUNTIME = ROOT / "constraints-runtime.txt"
+VERIFY_SCRIPT = ROOT / "scripts" / "verify_locked_versions.py"
 DOCKERFILE = ROOT / "backend" / "Dockerfile"
 DOCKERIGNORE = ROOT / ".dockerignore"
 CI = ROOT / ".github" / "workflows" / "ci.yml"
@@ -52,6 +64,53 @@ def _specs(path: Path) -> dict[str, str]:
     return result
 
 
+def _hash_counts(path: Path) -> dict[str, int]:
+    """统计锁文件中每个包声明的 sha256 hash 数量（含多行续行）。"""
+    counts: dict[str, int] = {}
+    current: str | None = None
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("--hash=sha256:"):
+            if current is not None:
+                counts[current] += 1
+            continue
+        if line.startswith("--"):
+            continue
+        if not raw[:1].isspace():
+            match = re.match(r"^([A-Za-z0-9_.\-]+)==([^\s\\]+)", raw)
+            if match:
+                current = canonicalize_name(match.group(1))
+                counts[current] = 0
+            else:
+                current = None
+    return counts
+
+
+def _load_verify_module():
+    spec = importlib.util.spec_from_file_location(
+        "verify_locked_versions", VERIFY_SCRIPT
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _applicable_requirements(package: str) -> list[Requirement]:
+    """返回包元数据中不带 extra 的基础依赖，并按当前解释器环境过滤 marker。"""
+    env = default_environment()
+    env["extra"] = ""
+    result: list[Requirement] = []
+    for raw in requires(package) or []:
+        req = Requirement(raw)
+        if req.marker is not None and not req.marker.evaluate(env):
+            continue
+        result.append(req)
+    return result
+
+
 class TestRuntimeLock:
     def test_lock_has_no_loose_constraints(self):
         text = REQUIREMENTS.read_text(encoding="utf-8")
@@ -62,6 +121,16 @@ class TestRuntimeLock:
         specs = _specs(REQUIREMENTS)
         assert len(specs) >= 50, f"锁文件只有 {len(specs)} 个包，疑似不是完整传递闭包"
         assert specs["torch"] == "2.14.0+cpu"
+
+    def test_runtime_lock_has_full_hashes_and_no_cuda_packages(self):
+        specs = _specs(REQUIREMENTS)
+        text = REQUIREMENTS.read_text(encoding="utf-8")
+        assert "nvidia-" not in text
+        assert "\ntriton==" not in text
+        counts = _hash_counts(REQUIREMENTS)
+        assert set(counts) == set(specs), "运行期锁 hash 解析结果与包清单不一致"
+        missing = sorted(name for name, n in counts.items() if n == 0)
+        assert missing == [], f"运行期锁缺少 sha256 hash 的包: {missing}"
 
     def test_every_direct_runtime_dependency_is_locked(self):
         locked = _specs(REQUIREMENTS)
@@ -87,6 +156,48 @@ class TestRuntimeLock:
         ):
             assert name not in locked, f"{name} 不应出现在运行期锁文件"
 
+    def test_runtime_lock_satisfies_dev_eval_dependency_constraints(self):
+        """R9-1：datasets / ragas / langchain-community 对运行期包的约束必须全部满足。"""
+        locked = _specs(REQUIREMENTS)
+        dev = _specs(REQUIREMENTS_DEV)
+        checked = 0
+        for package in ("datasets", "ragas", "langchain-community"):
+            assert package in dev, f"{package} 未在 requirements-dev.txt 固定版本"
+            assert version(package) == dev[package], (
+                f"当前环境 {package}=={version(package)} 与 requirements-dev.txt="
+                f"{dev[package]} 不一致，请按 requirements-ci.txt 安装"
+            )
+            for req in _applicable_requirements(package):
+                target = canonicalize_name(req.name)
+                if target not in locked:
+                    continue
+                checked += 1
+                assert req.specifier.contains(
+                    Version(locked[target]), prereleases=True
+                ), (
+                    f"{package} 要求 {req}，但运行期锁是 {target}=={locked[target]}"
+                )
+        assert checked >= 10, f"只校验了 {checked} 条约束，元数据可能缺失"
+
+    def test_constraints_runtime_keeps_conflict_packages_compatible(self):
+        constraints = {
+            canonicalize_name(req.name): req.specifier
+            for req in (
+                Requirement(line)
+                for line in _logical_requirement_lines(CONSTRAINTS_RUNTIME)
+            )
+        }
+        locked = _specs(REQUIREMENTS)
+        assert "huggingface-hub" in constraints
+        assert "fsspec" in constraints
+        for name in ("huggingface-hub", "fsspec"):
+            spec: SpecifierSet = constraints[name]
+            assert spec.contains(Version(locked[name]), prereleases=True), (
+                f"运行期锁 {name}=={locked[name]} 超出 constraints-runtime.txt {spec}"
+            )
+        assert not constraints["huggingface-hub"].contains(Version("2.0"))
+        assert not constraints["fsspec"].contains(Version("2026.9.0"))
+
     def test_dev_dependencies_are_exact(self):
         specs = _specs(REQUIREMENTS_DEV)
         for name in ("pytest", "pytest-asyncio", "pytest-cov", "ruff", "mypy", "ragas"):
@@ -111,6 +222,88 @@ class TestRuntimeLock:
             if pattern.search(path.read_text(encoding="utf-8", errors="ignore")):
                 offenders.append(str(path.relative_to(ROOT)))
         assert offenders == [], f"运行代码仍导入已移除依赖: {offenders}"
+
+
+class TestCiUnifiedLock:
+    def test_ci_lock_is_exact_hashed_and_cpu_only(self):
+        specs = _specs(REQUIREMENTS_CI)
+        assert len(specs) > 150, f"统一锁只有 {len(specs)} 个包，疑似闭包不完整"
+        assert specs["torch"] == "2.14.0+cpu"
+        text = REQUIREMENTS_CI.read_text(encoding="utf-8")
+        for token in (">=", "<=", "~=", "!=", ">", "<"):
+            assert token not in text, f"requirements-ci.txt 仍有松散约束 {token}"
+        assert "nvidia-" not in text
+        assert "\ntriton==" not in text
+        counts = _hash_counts(REQUIREMENTS_CI)
+        assert set(counts) == set(specs), "统一锁 hash 解析结果与包清单不一致"
+        missing = sorted(name for name, n in counts.items() if n == 0)
+        assert missing == [], f"统一锁缺少 sha256 hash 的包: {missing}"
+
+    def test_ci_lock_runtime_versions_match_runtime_lock_exactly(self):
+        runtime = _specs(REQUIREMENTS)
+        ci = _specs(REQUIREMENTS_CI)
+        for name, expected in runtime.items():
+            assert ci.get(name) == expected, (
+                f"统一锁中的运行期包版本与 requirements.txt 不一致: "
+                f"{name} runtime={expected} ci={ci.get(name)}"
+            )
+        assert len(ci) > len(runtime), "统一锁应包含运行期之外的测试/评测依赖"
+
+    def test_ci_lock_contains_dev_direct_pins(self):
+        dev = _specs(REQUIREMENTS_DEV)
+        ci = _specs(REQUIREMENTS_CI)
+        for name, expected in dev.items():
+            assert ci.get(name) == expected, (
+                f"统一锁缺少/改写了 requirements-dev.txt 直接依赖: "
+                f"{name} dev={expected} ci={ci.get(name)}"
+            )
+
+    def test_ci_lock_pins_eval_transitives(self):
+        """R9-1 复核点名的评测传递依赖必须全部进入统一锁并精确固定。"""
+        ci = _specs(REQUIREMENTS_CI)
+        for name in (
+            "diskcache",
+            "pyarrow",
+            "dill",
+            "pandas",
+            "multiprocess",
+            "aiohttp",
+            "httpx-sse",
+            "langchain-classic",
+            "nest-asyncio",
+            "appdirs",
+        ):
+            assert name in ci, f"统一锁缺少评测传递依赖: {name}"
+
+
+class TestVerifyLockedVersions:
+    def test_check_locks_detects_missing_and_version_drift(self):
+        module = _load_verify_module()
+        runtime = {"foo": "1.0", "bar": "2.0"}
+        assert module.check_locks(runtime, {"foo": "1.0", "bar": "2.0", "dev": "9.0"}) == []
+        missing = module.check_locks(runtime, {"foo": "1.0"})
+        assert len(missing) == 1 and "bar" in missing[0]
+        drift = module.check_locks(runtime, {"foo": "1.1", "bar": "2.0"})
+        assert len(drift) == 1 and "foo" in drift[0]
+
+    def test_check_installed_detects_rewritten_or_missing_runtime_packages(self):
+        module = _load_verify_module()
+        runtime = {"foo": "1.0", "bar": "2.0"}
+        assert module.check_installed(runtime, {"foo": "1.0", "bar": "2.0"}) == []
+        rewritten = module.check_installed(runtime, {"foo": "0.9", "bar": "2.0"})
+        assert len(rewritten) == 1 and "foo" in rewritten[0]
+        absent = module.check_installed(runtime, {"foo": "1.0"})
+        assert len(absent) == 1 and "bar" in absent[0]
+
+    def test_parse_lock_pins_ignores_hashes_and_options(self):
+        module = _load_verify_module()
+        pins = module.parse_lock_pins(
+            "--find-links https://example.invalid/\n"
+            "Foo_Bar==1.2.3 \\\n"
+            "    --hash=sha256:abc \\\n"
+            "    --hash=sha256:def\n"
+        )
+        assert pins == {"foo-bar": "1.2.3"}
 
 
 class TestDockerHardening:
@@ -165,13 +358,18 @@ class TestDockerHardening:
 
 
 class TestCiUsesSameLock:
-    def test_ci_installs_locked_runtime_and_pip_check(self):
+    def test_ci_installs_unified_lock_and_verifies_runtime_lock(self):
         text = CI.read_text(encoding="utf-8")
         assert 'python-version: "3.11.9"' in text
-        assert "pip install --require-hashes -r requirements.txt" in text
-        assert "pip install -r requirements-dev.txt" in text
+        assert "pip install --require-hashes -r requirements-ci.txt" in text
+        assert "pip install --require-hashes -r requirements.txt" not in text
+        assert "pip install -r requirements-dev.txt" not in text
+        assert "scripts/verify_locked_versions.py" in text
         assert "pip check" in text
         assert "torch.version.cuda is None" in text
+        assert text.index("verify_locked_versions.py") < text.index("pip check"), (
+            "必须先断言运行期锁未被改写，再执行 pip check"
+        )
 
     def test_ci_no_longer_installs_floating_torch(self):
         text = CI.read_text(encoding="utf-8")

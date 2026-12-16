@@ -1,0 +1,15 @@
+# 运行期锁与评测依赖共存的兼容约束（R9-1）
+#
+# datasets==5.0.1 声明：
+#   fsspec[http]<=2026.6.0,>=2023.1.0
+#   huggingface-hub<2.0,>=0.25.0
+# 运行期 requirements.txt 必须落在这两个范围内，否则 requirements-dev.txt
+# 与 requirements.txt 无法同时安装（pip 会降级/改写已锁定的运行期包）。
+#
+# 重新生成运行期锁：
+#   uv pip compile requirements.in --constraint constraints-runtime.txt \
+#       --python-version 3.11 --python-platform linux \
+#       --find-links https://download.pytorch.org/whl/cpu/ \
+#       --generate-hashes -o requirements.txt
+huggingface-hub<2.0
+fsspec<=2026.6.0

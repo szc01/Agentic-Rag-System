@@ -1,7 +1,8 @@
 # syntax=docker/dockerfile:1.7
-# F30：固定 Python 补丁版本 + 多阶段构建 + 非 root 运行。
-# 依赖只来自根目录 requirements.txt（与 CI 共用同一份锁文件），
-# torch 固定为 requirements.txt 中的 2.14.0+cpu，镜像内断言 torch.version.cuda is None。
+# F30/R9-1：固定 Python 补丁版本 + 多阶段构建 + 非 root 运行。
+# 运行镜像只装根目录运行期锁 requirements.txt；CI 装同源统一锁 requirements-ci.txt
+# （运行期包版本与 requirements.txt 逐项一致，由 scripts/verify_locked_versions.py 校验）。
+# torch 固定为 2.14.0+cpu，镜像内断言 torch.version.cuda is None。
 
 # ── 构建阶段：只在这里安装编译器和 Python 依赖 ─────────────────
 FROM python:3.11.9-slim-bookworm AS builder

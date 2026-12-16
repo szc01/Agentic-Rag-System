@@ -15,15 +15,16 @@ jobs:
           python-version: "3.11.9"
           cache: pip
 
-      # F30：Docker 与 CI 共用根目录 requirements.txt（带 hash 的完整锁文件）；
-      # torch 已锁定为 +cpu 本地版本，不再单独安装浮动 torch。
-      - name: Install runtime dependencies (locked)
+      # F30/R9-1：CI 使用与运行期锁同源的统一锁（运行期 + 测试/评测一次解析，全部精确固定并带 hash），
+      # 不再先装 requirements.txt 再装未锁定的 requirements-dev.txt；torch 锁定为 +cpu 本地版本。
+      - name: Install locked dependencies (runtime + dev/eval)
         run: |
           python -m pip install --upgrade pip
-          python -m pip install --require-hashes -r requirements.txt
+          python -m pip install --require-hashes -r requirements-ci.txt
 
-      - name: Install dev/eval dependencies
-        run: python -m pip install -r requirements-dev.txt
+      # R9-1：显式断言运行期锁未被 dev/eval 依赖改写（逐包比对 importlib.metadata 与 requirements.txt）
+      - name: Verify runtime lock was not rewritten
+        run: python scripts/verify_locked_versions.py
 
       - name: Verify dependency closure and CPU-only torch
         run: |
