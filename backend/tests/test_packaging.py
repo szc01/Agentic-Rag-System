@@ -127,6 +127,8 @@ class TestRuntimeLock:
         specs = _specs(REQUIREMENTS)
         assert len(specs) >= 50, f"锁文件只有 {len(specs)} 个包，疑似不是完整传递闭包"
         assert specs["torch"] == "2.14.0+cpu"
+        assert "--extra-index-url https://download.pytorch.org/whl/cpu" in REQUIREMENTS.read_text(encoding="utf-8")
+        assert "--find-links https://download.pytorch.org/whl/cpu/" not in REQUIREMENTS.read_text(encoding="utf-8")
 
     def test_runtime_lock_has_full_hashes_and_no_cuda_packages(self):
         specs = _specs(REQUIREMENTS)
@@ -244,6 +246,8 @@ class TestCiUnifiedLock:
         assert set(counts) == set(specs), "统一锁 hash 解析结果与包清单不一致"
         missing = sorted(name for name, n in counts.items() if n == 0)
         assert missing == [], f"统一锁缺少 sha256 hash 的包: {missing}"
+        assert "--extra-index-url https://download.pytorch.org/whl/cpu" in REQUIREMENTS_CI.read_text(encoding="utf-8")
+        assert "--find-links https://download.pytorch.org/whl/cpu/" not in REQUIREMENTS_CI.read_text(encoding="utf-8")
 
     def test_ci_lock_runtime_versions_match_runtime_lock_exactly(self):
         runtime = _specs(REQUIREMENTS)

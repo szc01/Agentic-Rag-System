@@ -9,7 +9,7 @@
 # 重新生成运行期锁：
 #   uv pip compile requirements.in --constraint constraints-runtime.txt \
 #       --python-version 3.11 --python-platform linux \
-#       --find-links https://download.pytorch.org/whl/cpu/ \
+#       --extra-index-url https://download.pytorch.org/whl/cpu \
 #       --generate-hashes -o requirements.txt
 huggingface-hub<2.0
 fsspec<=2026.6.0

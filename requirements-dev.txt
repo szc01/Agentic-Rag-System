@@ -5,7 +5,7 @@
 # 重新生成统一锁：
 #   uv pip compile requirements.in requirements-dev.txt --constraint requirements.txt \
 #       --python-version 3.11 --python-platform linux \
-#       --find-links https://download.pytorch.org/whl/cpu/ --generate-hashes -o requirements-ci.txt
+#       --extra-index-url https://download.pytorch.org/whl/cpu --generate-hashes -o requirements-ci.txt
 #
 # 说明：
 #   - 本文件只列直接依赖的精确版本；完整传递闭包（含运行期包）见 requirements-ci.txt；
