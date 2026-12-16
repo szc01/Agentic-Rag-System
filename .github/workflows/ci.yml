@@ -6,7 +6,8 @@ on:
 
 jobs:
   quality-and-tests:
-    runs-on: ubuntu-latest
+    # R11-1：Python 3.11.9 在 setup-python 工具缓存中仅提供到 Ubuntu 24.04，固定 runner 避免 ubuntu-latest 漂移
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 

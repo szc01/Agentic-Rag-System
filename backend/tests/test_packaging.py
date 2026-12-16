@@ -435,6 +435,7 @@ class TestCiUsesSameLock:
     def test_ci_installs_unified_lock_and_verifies_runtime_lock(self):
         text = CI.read_text(encoding="utf-8")
         assert 'python-version: "3.11.9"' in text
+        assert "runs-on: ubuntu-24.04" in text
         assert "pip install --require-hashes -r requirements-ci.txt" in text
         assert "pip install --require-hashes -r requirements.txt" not in text
         assert "pip install -r requirements-dev.txt" not in text
